@@ -530,12 +530,31 @@ def verify_candidate(svc, candidate, config, file):
     return ref
 
 
+def build_source_revision(svc, version_file):
+    """Optional guard against dirty Git working trees; not an immutable snapshot."""
+    if not svc['local_build'].get('require_clean_git', False):
+        return None
+    build = compose_config(svc, version_file)['services'][svc['compose_service']]['build']
+    context = Path(build['context'])
+    if not context.is_absolute():
+        context = svc['_dir'] / context
+    if not context.is_dir():
+        raise UpdateError('require_clean_git requires a local Git build context')
+    git = ['git', '-C', str(context)]
+    if cmd(git + ['status', '--porcelain=v1', '--untracked-files=all']):
+        raise UpdateError('Local build Git working tree is dirty')
+    return cmd(git + ['rev-parse', 'HEAD'])
+
+
 def build_candidate(svc, version_file, staged_ref):
     # A separate output tag keeps the currently deployed tag available until backup completes.
+    revision = build_source_revision(svc, version_file)
     overlay = version_file.with_name('build.json')
     overlay.write_text(json.dumps({'services': {svc['compose_service']: {'image': staged_ref}}}), encoding='utf-8')
     compose(svc, 'build', '--pull', svc['compose_service'], version_file=version_file,
             extra_files=(overlay,), timeout=3600)
+    if revision is not None and build_source_revision(svc, version_file) != revision:
+        raise UpdateError('Local build Git revision changed during build')
     return image_id(staged_ref)
 
 def archive_bind(source, destination):
@@ -638,12 +657,21 @@ def restore(svc, path, with_versions=True, allowed_roots=(), backup_root=None):
         raise UpdateError('Incompatible backup scope; v0.2 full-stack archives require old recovery procedure')
     if sha256(path / 'versions.env') != manifest['versions_sha256']:
         raise UpdateError('Backup versions checksum mismatch')
+    if with_versions:
+        key = svc['version_variable']
+        if parse_env(path / 'versions.env').get(key) != manifest['old_version']:
+            raise UpdateError('Backup version does not match manifest')
+        if key not in parse_env(svc['_dir'] / 'versions.env'):
+            raise UpdateError('Managed version variable missing from current configuration')
     expected_id = manifest['old_image_id']
     old_ref = manifest.get('old_image_ref', f'{svc["image"]}:{manifest["old_version"]}')
     local_image = manifest.get('local_image')
     if local_image is not None:
-        versions = path / 'versions.env' if with_versions else None
-        restore_ref = target_image(svc, compose_config(svc, versions), manifest['old_version'])
+        if with_versions:
+            with candidate_env(svc, manifest['old_version']) as versions:
+                restore_ref = target_image(svc, compose_config(svc, versions), manifest['old_version'])
+        else:
+            restore_ref = target_image(svc, compose_config(svc), manifest['old_version'])
         if image_key(restore_ref) != image_key(local_image):
             raise UpdateError('Backup local image does not match the current Compose definition')
         if tagged_image_id(local_image) == expected_id:
@@ -670,7 +698,7 @@ def restore(svc, path, with_versions=True, allowed_roots=(), backup_root=None):
     target = svc['compose_service']
     compose(svc, 'stop', target, timeout=300)
     if with_versions:
-        atom_write(svc['_dir'] / 'versions.env', (path / 'versions.env').read_text(encoding='utf-8'))
+        replace_env(svc['_dir'] / 'versions.env', svc['version_variable'], manifest['old_version'])
     for row in manifest['volumes']:
         cmd(['docker', 'run', '--rm', '--network', 'none', '--mount', f'type=volume,source={row["volume"]},target=/target',
              '--mount', f'type=bind,source={path},target=/backup,readonly', svc.get('archive_image', 'busybox:1.36.1'),
