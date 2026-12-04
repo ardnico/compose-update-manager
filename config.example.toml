@@ -46,3 +46,6 @@ health_url = "http://127.0.0.1:18081/"
 [services.app.local_build]
 # Set build.args.BASE_IMAGE to busybox:${APP_BASE_VERSION} in Compose.
 base_argument = "BASE_IMAGE"
+
+# Optional: refuse dirty Git trees and detect HEAD changes during build.
+# require_clean_git = true
