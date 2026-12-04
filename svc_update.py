@@ -132,11 +132,9 @@ def load_config(path):
     root.mkdir(parents=True, exist_ok=True)
     conf['_backup_root'] = root
     allowlist = conf['global'].get('allowed_bind_roots', [])
-    if not isinstance(allowlist, list) or any(not isinstance(v, str) or not Path(v).is_absolute() or not Path(v).is_dir() for v in allowlist):
+    if not isinstance(allowlist, list) or any(not isinstance(v, str) for v in allowlist):
         raise UpdateError('global.allowed_bind_roots must list existing absolute directories')
-    for v in allowlist:
-        if Path(v).resolve() == Path('/') or any(p.is_symlink() for p in (Path(v), *Path(v).parents)):
-            raise UpdateError(f'Unsafe allowed_bind_roots entry: {v}')
+    conf['global']['allowed_bind_roots'] = normalize_bind_roots(allowlist)
     services = conf.get('services', {})
     if not services:
         raise UpdateError('No [services.*] configured')
@@ -325,6 +323,24 @@ def ensure_plain_tree(source):
     return 'directory'
 
 
+def normalize_bind_roots(roots):
+    """Validate and normalize both TOML strings and internal Path objects."""
+    normalized = []
+    for value in roots:
+        if not isinstance(value, (str, Path)):
+            raise UpdateError('Invalid allowed_bind_roots entry')
+        path = Path(value)
+        if not path.is_absolute() or not path.is_dir():
+            raise UpdateError(f'allowed_bind_roots must contain existing absolute directories: {path}')
+        if any(p.is_symlink() for p in (path, *path.parents)):
+            raise UpdateError(f'Unsafe allowed_bind_roots entry: {path}')
+        resolved = path.resolve(strict=True)
+        if resolved == Path('/'):
+            raise UpdateError(f'Unsafe allowed_bind_roots entry: {path}')
+        normalized.append(resolved)
+    return normalized
+
+
 def check_bind_source(source, backup_root, allowed_roots, writable):
     """Validated canonical host path, guarded against destructive restore."""
     if not source or not Path(source).is_absolute():
@@ -338,6 +354,7 @@ def check_bind_source(source, backup_root, allowed_roots, writable):
     if resolved == Path('/') or under(backup_root, resolved) or under(resolved, backup_root):
         raise UpdateError(f'Unsafe bind/backup overlap: {resolved}')
     if writable:
+        allowed_roots = normalize_bind_roots(allowed_roots)
         if not allowed_roots:
             raise UpdateError('RW bind mount requires global.allowed_bind_roots allowlist')
         if not any(under(resolved, root) and resolved != root for root in allowed_roots):
@@ -403,7 +420,7 @@ def inspect_stack(svc, config, backup_root=None, allowed_roots=()):
     named = set()
     binds = {}
     backup_root = backup_root or Path('/var/backups/svc-update').resolve()
-    allowed_roots = [Path(root).resolve(strict=True) for root in allowed_roots]
+    allowed_roots = normalize_bind_roots(allowed_roots)
     target_mounts = services[target].get('volumes', [])
     for mount in target_mounts:
         if not isinstance(mount, dict):
