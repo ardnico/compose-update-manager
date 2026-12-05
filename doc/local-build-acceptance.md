@@ -39,3 +39,11 @@ versions.env contains APP_BASE_VERSION with an existing exact numeric tag. Creat
 ## Report
 
 For each case record PASS / FAIL / BLOCKED, commands, expected/actual, evidence paths and remaining risks. Do not silently fix the test environment or modify production. Report same-tag digest changes, immutable Git snapshots, external DB consistency and multi-stage base discovery as out of scope for this increment.
+
+## Case 13 regression (notification and systemd)
+
+- Run all unit tests, then repeat cases 01–12 without changes to the production environment.
+- Use a disposable SMTP receiver; assert exactly one SUCCESS message for a successful upgrade, one ABORTED message for a candidate build failure, and one ROLLED BACK message for a recovered deployment failure. Verify nonzero exit for both failure paths and unchanged target container on build failure. SMTP delivery failures must not undo a committed update.
+- Install the distributed service and timer in a disposable systemd environment. Shorten only the timer schedule with a test override; keep ProtectHome=true and all packaged service settings. Run a real local-build update through timer activation, not merely status or a no-candidate check. Verify ExecMainStatus=0, actual candidate deployment, sibling preservation, notification and journal. Confirm DOCKER_CONFIG points to /var/lib/svc-update-docker and its permissions are 0700. Verify Compose/Buildx plugins are available system-wide. Do not mount the host Docker socket or disable the sandbox to pass.
+- The service uses its own Docker config; existing root Docker credentials/plugins are not inherited. For targets under /home or /root, ProtectHome remains a restriction. Record environment-specific issues separately.
+- Known limitation: staging tags may remain after SIGKILL. Do not bulk-prune them; record residual tags and image IDs. Cleanup after interrupted transactions remains outside this increment.
