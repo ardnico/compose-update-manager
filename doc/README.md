@@ -194,6 +194,24 @@ sudo svc-update --config /path/to/config.toml status
 
 Composeファイルを明示しない場合は、`compose.yaml`、`compose.yml`、`docker-compose.yaml`、`docker-compose.yml` の順で最初に見つかった1つを選びます。オーバーライドファイルも使う運用なら `compose_files = ["compose.yaml", "compose.override.yaml"]` のように順番を指定します。
 
+### 中断時の復旧
+
+```bash
+sudo svc-update recover app
+sudo svc-update recover app --apply
+```
+
+対象サービス設定で `auto_update = true` と `auto_recover = true` を指定すると、
+次回の `run --apply` が安全に識別できる停止段階・確定済み段階を復旧します。
+既定では自動復旧しません。停止した旧コンテナは同一IDを確認して再開し、
+確定済みの更新は正常性を確認して履歴を確定します。同じ実行で再更新しません。
+
+バックアップ中の中断は孤立したアーカイブ処理が終了していることを確認してから
+手動 `recover --apply` を実行します。配備中・ロールバック中・旧形式の
+ジャーナルは自動処理の対象外です。データ復元の要否を判断して既存の
+`restore` を利用します。復旧は一時タグやバックアップを削除しません。
+外部Docker操作やファイル変更、過去の残存プロセスを排除できる場合だけ利用してください。
+
 ### バックアップの世代管理
 
 必要な場合のみ、サービス設定に以下の2項目を追加します。

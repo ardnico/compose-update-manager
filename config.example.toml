@@ -14,6 +14,8 @@ to = ["ops@example.invalid"]
 [services.nginx]
 enabled = false
 auto_update = false
+# Optional safe-stage recovery on run --apply; requires exclusive service ownership.
+# auto_recover = true
 policy = "patch"  # patch, minor, major, any, latest
 image = "nginx"   # Public Docker Hub images only
 compose_service = "web" # The services: KEY, not container_name
@@ -37,6 +39,8 @@ health_timeout_seconds = 90
 [services.app]
 enabled = false
 auto_update = false
+# Optional safe-stage recovery on run --apply; requires exclusive service ownership.
+# auto_recover = true
 policy = "patch"
 image = "busybox" # Docker Hub base repository used in the Dockerfile
 compose_service = "app"

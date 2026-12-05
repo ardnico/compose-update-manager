@@ -194,6 +194,43 @@ The updater stops **only** `compose_service`, backs up **only the target's** nam
 
 On interrupted transactions, `inflight.json` remains and subsequent updates stop for manual inspection. Restoration checks backup hashes and prior Docker image identity, but multi-mount restore is **not atomic**. This tool does not perform DB migration compatibility checks and is not suitable for all production databases. Health probes check the target service and a configured localhost HTTP endpoint. Email notifications are optional.
 
+### Interrupted transaction recovery (opt-in)
+
+```bash
+sudo svc-update recover app           # inspect and preview, no writes
+sudo svc-update recover app --apply   # resume only a safely identified stage
+```
+
+New deployment journals include the original container ID, the old/new image IDs
+and refs, and hashes of the resolved Compose configuration and versions.env.
+Old journals remain supported by the existing manual restore procedure, but
+are not eligible for automatic recovery.
+
+| Journal stage | Explicit recover | Automatic recovery |
+| --- | --- | --- |
+| stopping | Verify/restart the exact old container | Same, if opted in |
+| backing_up | Verify/restart old container after ensuring archive workers have exited | Refuse |
+| deploying / rolling_back | Refuse; review and use verified manual restore | Refuse |
+| committed | Verify exact healthy new container, backup and image identity; finalize history | Same, if opted in |
+| malformed/legacy/unknown | Refuse | Refuse |
+
+To enable limited automatic recovery, set `auto_recover = true` within an enabled
+service with `auto_update = true`. Only `run --apply` (including the timer) attempts
+recovery; it does not attempt a new update for that service in the same invocation.
+The default is false. Do not enable unless the updater owns the managed service,
+no other writer can manipulate its files or Docker objects, and no previous
+updater/Compose child commands remain active. The packaged systemd service uses
+the normal control-group process lifecycle; a manually killed Python process
+alone is not proof all children have exited. Verify this before manual recovery.
+
+The journal is removed only after health and identity verification and, for
+committed deployments, history bookkeeping. A failed or repeated recovery
+preserves the journal. A staging ledger remains for separately reviewed cleanup;
+this command never deletes images or backup generations. The automatic path
+reports RECOVERED or RECOVERY BLOCKED through the existing notification mechanism.
+It cannot undo writes made by a running candidate and deliberately never invokes
+data restore. Manual restore may overwrite data and must be separately reviewed.
+
 ### Backup generation retention (manual, opt-in)
 
 Backup deletion is separate from `keep_previous_images` (Docker tag retention).

@@ -148,6 +148,8 @@ def load_config(path):
         if keep is not None and (type(keep) is not int or keep < 0):
             raise UpdateError(f'{name}: keep_previous_images must be a nonnegative integer')
         retention_policy(svc)
+        if type(svc.get('auto_recover', False)) is not bool:
+            raise UpdateError(f'{name}: auto_recover must be a boolean')
         if not svc.get('enabled', False):
             continue
         if not svc['_dir'].is_dir():
@@ -486,7 +488,7 @@ def inspect_stack(svc, config, backup_root=None, allowed_roots=()):
     if not container['State']['Running']:
         raise UpdateError(f'{target}: not running')
     return {'volumes': names, 'binds': sorted(binds.values(), key=lambda row: row['source']),
-            'running_image_id': container.get('Image')}
+            'running_image_id': container.get('Image'), 'container_id': container.get('Id')}
 
 
 def target_container(svc):
@@ -773,7 +775,7 @@ def health(svc, expected_image_id=None):
                     raise UpdateError("Healthcheck redirected off localhost")
                 if response.status != 200:
                     raise UpdateError(f'HTTP health status {response.status}')
-            return
+            return container.get('Id')
         except Exception as exc:
             last = str(exc)
             time.sleep(5)
@@ -809,6 +811,132 @@ def make_journal(root, svc, stage, **kwargs):
     state = root / svc['_name'] / 'inflight.json'
     atom_write(state, json.dumps({'stage': stage, 'time': now(), **kwargs}, indent=2) + '\n')
     return state
+
+
+
+def recovery_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def recovery_scope(svc):
+    return recovery_digest({'directory': str(svc['_dir']), 'name': svc['_name'],
+                            'compose_service': svc['compose_service'], 'image': svc['image'],
+                            'version_variable': svc['version_variable'], 'health_url': svc.get('health_url'),
+                            'local_build': svc.get('local_build')})
+
+
+def recovery_snapshot(svc, previous, upcoming, old_ref, mounts):
+    """Persist identities, not secrets or Compose environment contents."""
+    old_config = compose_config(svc)
+    env = svc['_dir'] / 'versions.env'
+    with candidate_env(svc, upcoming.version) as version_file:
+        new_config = compose_config(svc, version_file)
+        new_env = sha256(version_file)
+    return {'format': 1, 'scope_hash': recovery_scope(svc), 'old_ref': old_ref,
+            'previous_ref': previous.ref, 'old_id': previous.id, 'new_ref': upcoming.ref,
+            'new_id': upcoming.id, 'original_container': mounts.get('container_id'),
+            'old_config_hash': recovery_digest(old_config), 'new_config_hash': recovery_digest(new_config),
+            'old_env_hash': sha256(env), 'new_env_hash': new_env}
+
+
+def recovery_container(svc):
+    ids = compose(svc, 'ps', '-a', '-q', svc['compose_service']).splitlines()
+    if len(ids) != 1:
+        raise UpdateError('Recovery requires exactly one existing target container')
+    return json.loads(cmd(['docker', 'inspect', ids[0]]))[0]
+
+
+def recover_interrupted(conf, svc, apply=False, *, automatic=False):
+    """Resume only unambiguous, non-data-destructive stages; never replay restore."""
+    root = conf['_backup_root']
+    journal = root / svc['_name'] / 'inflight.json'
+    if not os.path.lexists(journal):
+        print(f'{svc["_name"]}: no interrupted deployment')
+        return
+    for path in (root, journal.parent):
+        private_backup_entry(path, directory=True)
+    private_backup_entry(journal)
+    row = json.loads(journal.read_text(encoding='utf-8'))
+    if not isinstance(row, dict) or type(row.get('format')) is not int or row['format'] != 1:
+        raise UpdateError('Legacy or invalid recovery journal; manual review required')
+    stage = row.get('stage')
+    if stage not in ('stopping', 'backing_up', 'committed'):
+        raise UpdateError(f'Interrupted stage {stage!r} requires manual restore/review; automatic data rollback refused')
+    if automatic and stage == 'backing_up':
+        raise UpdateError('Interrupted backup may have an active archive worker; manual review required')
+    if row.get('scope_hash') != recovery_scope(svc):
+        raise UpdateError('Recovery service configuration changed')
+    for key in ('old', 'new'):
+        if not isinstance(row.get(key), str) or not VERSION.fullmatch(row[key]):
+            raise UpdateError('Invalid journal version')
+    for key in ('old_id', 'new_id'):
+        if not isinstance(row.get(key), str) or not IMAGE_ID.fullmatch(row[key]):
+            raise UpdateError('Invalid journal image identity')
+    for key in ('old_ref', 'previous_ref', 'new_ref'):
+        if not isinstance(row.get(key), str) or not LOCAL_IMAGE.fullmatch(row[key]):
+            raise UpdateError('Invalid journal image reference')
+    for key in ('old_config_hash', 'new_config_hash', 'old_env_hash', 'new_env_hash'):
+        if not isinstance(row.get(key), str) or not re.fullmatch(r'[0-9a-f]{64}', row[key]):
+            raise UpdateError('Invalid recovery fingerprint')
+    if not isinstance(row.get('original_container'), str) or not re.fullmatch(r'[0-9a-f]{64}', row['original_container']):
+        raise UpdateError('Invalid original container identity')
+    prefix = 'new' if stage == 'committed' else 'old'
+    version, ref, expected_id = row[prefix], row[prefix + '_ref'], row[prefix + '_id']
+    config = compose_config(svc)
+    if (current_version(svc) != version or sha256(svc['_dir'] / 'versions.env') != row[prefix + '_env_hash']
+            or recovery_digest(config) != row[prefix + '_config_hash']
+            or image_key(target_image(svc, config, version)) != image_key(ref)):
+        raise UpdateError('Compose configuration or version changed since interruption')
+    if tagged_image_id(ref) != expected_id:
+        raise UpdateError('Recovery image reference changed or missing')
+    container = recovery_container(svc)
+    state = container['State']
+    if container.get('Image') != expected_id or state.get('Paused') or state.get('Restarting'):
+        raise UpdateError('Recovery container identity/state mismatch')
+    if not isinstance(container.get('Id'), str) or not re.fullmatch(r'[0-9a-f]{64}', container['Id']):
+        raise UpdateError('Invalid observed container identity')
+    if stage == 'committed':
+        if container['Id'] != row.get('committed_container'):
+            raise UpdateError('Committed container was replaced')
+        if state.get('Running') is not True or state.get('Status') != 'running':
+            raise UpdateError('Committed target is not running; manual review required')
+        backup_value = row.get('backup')
+        if not isinstance(backup_value, str):
+            raise UpdateError('Missing committed backup reference')
+        path = Path(backup_value)
+        if path.parent != journal.parent or not re.fullmatch(r'\d{8}T\d{6}Z', path.name):
+            raise UpdateError('Invalid committed backup path')
+        inspect_backup_generation(path, svc, dt.datetime.now(dt.timezone.utc), mounted_paths())
+        manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+        old_version, old_id, old_backup_ref, _ = backup_image_identity(manifest, svc)
+        if (old_version != row['old'] or old_id != row['old_id']
+                or image_key(old_backup_ref) != image_key(row['previous_ref'])
+                or tagged_image_id(row['previous_ref']) != old_id):
+            raise UpdateError('Committed backup identity mismatch')
+        action = 'finalize committed deployment (no data rollback)'
+    else:
+        if container.get('Id') != row['original_container']:
+            raise UpdateError('Original container was replaced')
+        if (state.get('Status'), state.get('Running')) not in (('running', True), ('exited', False)):
+            raise UpdateError('Original container has unexpected state')
+        action = 'verify original container' if state['Running'] else 'start original container'
+    print(f'{svc["_name"]}: {"RECOVER" if apply else "WOULD_RECOVER"} {stage}: {action}')
+    if not apply:
+        return
+    # Caller holds the updater lock. External Compose/Docker writers and orphan
+    # updater children must be excluded by the operator.
+    if stage != 'committed' and not state['Running']:
+        compose(svc, 'start', svc['compose_service'], timeout=300)
+    health(svc, expected_id)
+    after = recovery_container(svc)
+    if after.get('Id') != container['Id'] or after.get('Image') != expected_id or not after['State'].get('Running'):
+        raise UpdateError('Recovery target changed during health verification')
+    if stage == 'committed':
+        record_previous_image(journal.with_name('image-history.json'), row['previous_ref'], row['old_id'], row['new_ref'])
+    journal.unlink()
+    emit(conf, f'RECOVERED {svc["_name"]}', f'{stage}: {action}; health verified. No data rollback.')
+    if os.path.lexists(staging_path(root, svc)):
+        print(f'{svc["_name"]}: staging record remains; review cleanup-staging separately')
 
 
 def image_history(path):
@@ -1234,27 +1362,35 @@ def deploy_update(conf, svc, mounts, previous, upcoming, old_ref, existing_new_i
     backup_dir = None
     changed = False
     created_tag = False
+    committed_stage = False
     try:
-        make_journal(root, svc, 'stopping', old=old, new=candidate)
+        # Record the recovery fingerprint before issuing any stop command.
+        recovery = recovery_snapshot(svc, previous, upcoming, old_ref, mounts)
+        make_journal(root, svc, 'stopping', old=old, new=candidate, **recovery)
         compose(svc, 'stop', svc['compose_service'], timeout=360)
-        make_journal(root, svc, 'backing_up', old=old, new=candidate)
+        make_journal(root, svc, 'backing_up', old=old, new=candidate, **recovery)
         backup_dir = backup(svc, root, mounts, old, previous.id,
                             local_image=old_ref if local else None, old_image_ref=previous.ref)
-        make_journal(root, svc, 'deploying', old=old, new=candidate, backup=str(backup_dir))
+        make_journal(root, svc, 'deploying', old=old, new=candidate, backup=str(backup_dir), **recovery)
         changed = True
         if local:
             cmd(['docker', 'image', 'tag', upcoming.id, upcoming.ref])
             created_tag = existing_new_id is None
         replace_env(svc['_dir'] / 'versions.env', svc['version_variable'], candidate)
         compose(svc, 'up', '-d', '--no-deps', '--no-build', '--pull', 'never', svc['compose_service'], timeout=600)
-        health(svc, upcoming.id)
-        make_journal(root, svc, 'committed', old=old, new=candidate, backup=str(backup_dir))
+        healthy_container = health(svc, upcoming.id)
+        committed_stage = True
+        make_journal(root, svc, 'committed', old=old, new=candidate, backup=str(backup_dir),
+                     committed_container=healthy_container if isinstance(healthy_container, str) else None, **recovery)
         record_previous_image(journal.with_name('image-history.json'), previous.ref, previous.id, upcoming.ref)
     except Exception as exc:
         failure = str(exc)
+        if committed_stage:
+            emit(conf, f'RECOVERY REQUIRED {svc["_name"]}', f'Deployment verified but bookkeeping failed: {failure}\nJournal: {journal}')
+            raise UpdateError('Committed deployment bookkeeping failed; recovery required (no rollback)') from exc
         if backup_dir and changed:
             try:
-                make_journal(root, svc, 'rolling_back', old=old, new=candidate, backup=str(backup_dir), failure=failure)
+                make_journal(root, svc, 'rolling_back', old=old, new=candidate, backup=str(backup_dir), failure=failure, **recovery)
                 restore(svc, backup_dir, allowed_roots=conf['global'].get('allowed_bind_roots', []), backup_root=root)
                 if created_tag:
                     remove_temporary_image(upcoming.ref, upcoming.id)
@@ -1291,6 +1427,9 @@ def main():
     s.add_argument('service')
     s.add_argument('--backup-id', required=True)
     s.add_argument('--apply', action='store_true')
+    s = sub.add_parser('recover', help='Preview or resume a safely identifiable interrupted deployment')
+    s.add_argument('service')
+    s.add_argument('--apply', action='store_true')
     s = sub.add_parser('backups', help='List backup generations and old image availability')
     s.add_argument('service')
     s = sub.add_parser('prune-backups', help='Preview or explicitly prune expired backup generations')
@@ -1309,12 +1448,14 @@ def main():
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise UpdateError('Another updater process is running')
-        if args.action in ('backups', 'cleanup-staging', 'prune-backups'):
+        if args.action in ('backups', 'cleanup-staging', 'prune-backups', 'recover'):
             svc = conf['services'][args.service]
             if not svc.get('enabled', False):
                 raise UpdateError('Service disabled')
             if args.action == 'backups':
                 list_backups(conf['_backup_root'], svc)
+            elif args.action == 'recover':
+                recover_interrupted(conf, svc, args.apply)
             elif args.action == 'prune-backups':
                 prune_backups(conf['_backup_root'], svc, args.apply)
             else:
@@ -1352,7 +1493,15 @@ def main():
                     state = conf['_backup_root'] / name / 'inflight.json'
                     print(f'{name}: configured={old}, auto_update={svc.get("auto_update", False)}, interrupted={state.exists()}')
                 else:
-                    if (conf['_backup_root'] / name / 'inflight.json').exists():
+                    if os.path.lexists(conf['_backup_root'] / name / 'inflight.json'):
+                        if args.action == 'run' and args.apply and svc.get('auto_recover') is True:
+                            try:
+                                recover_interrupted(conf, svc, True, automatic=True)
+                            except Exception as exc:
+                                emit(conf, f'RECOVERY BLOCKED {name}', str(exc))
+                                raise
+                            # Never attempt another update in the same invocation.
+                            continue
                         raise UpdateError('Interrupted transaction; inspect journal before proceeding')
                     candidate = discover(svc)
                     if args.action == 'check':
