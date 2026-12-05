@@ -871,17 +871,19 @@ def do_upgrade(conf, svc, candidate, apply=False):
     journal = root / svc['_name'] / 'inflight.json'
     if journal.exists():
         raise UpdateError(f'Existing interrupted transaction: {journal}. Manual review required')
-    config = compose_config(svc)
-    mounts = inspect_stack(svc, config, root, conf['global'].get('allowed_bind_roots', []))
-    old_ref = target_image(svc, config, old)
-    previous_id = image_id(old_ref)
-    if mounts.get('running_image_id') not in (None, previous_id):
-        raise UpdateError(f'Running container does not match the configured image {old_ref}')
     local = 'local_build' in svc
     staged_ref = archive_ref = new_ref = new_id = None
     existing_new_id = None
     committed = False
+    deployment_started = False
+    previous_id = None
     try:
+        config = compose_config(svc)
+        mounts = inspect_stack(svc, config, root, conf['global'].get('allowed_bind_roots', []))
+        old_ref = target_image(svc, config, old)
+        previous_id = image_id(old_ref)
+        if mounts.get('running_image_id') not in (None, previous_id):
+            raise UpdateError(f'Running container does not match the configured image {old_ref}')
         # Resolve and build/pull the candidate while the old container is running.
         with candidate_env(svc, candidate) as version_file:
             new_ref = verify_candidate(svc, candidate, config, version_file)
@@ -907,8 +909,14 @@ def do_upgrade(conf, svc, candidate, apply=False):
             raise UpdateError(f'Configured image tag changed during preparation: {old_ref}')
         previous = ImageVersion(old, archive_ref or old_ref, previous_id)
         upcoming = ImageVersion(candidate, new_ref, new_id)
+        deployment_started = True
         backup_dir = deploy_update(conf, svc, mounts, previous, upcoming, old_ref, existing_new_id)
         committed = True
+    except Exception as exc:
+        if not deployment_started:
+            emit(conf, f'ABORTED {svc["_name"]} {old} -> {candidate}',
+                 f'Preparation failed: {exc}\nNo new version deployed; target was not stopped.')
+        raise
     finally:
         if staged_ref:
             remove_temporary_image(staged_ref, new_id)
