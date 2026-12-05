@@ -850,6 +850,70 @@ def prune_images(conf, svc, path, current_ref):
         write_image_history(path, remaining)
 
 
+def staging_path(root, svc):
+    return root / svc['_name'] / 'staging.json'
+
+
+def record_staging(root, svc, ref, image=None):
+    path = staging_path(root, svc)
+    atom_write(path, json.dumps({'transaction_id': ref.split(':', 1)[1],
+                                 'ref': ref, 'id': image}, indent=2) + '\n')
+    return path
+
+
+def recover_staging(root, svc, apply=False):
+    """Remove only a recorded, verified staging tag. Never remove history tags."""
+    path = staging_path(root, svc)
+    if not path.exists():
+        print(f'{svc["_name"]}: no staging record')
+        return
+    if (path.parent / 'inflight.json').exists():
+        raise UpdateError('Interrupted deployment: restore and verify before staging cleanup')
+    row = json.loads(path.read_text(encoding='utf-8'))
+    tx = row.get('transaction_id', '')
+    ref = row.get('ref', '')
+    expected = row.get('id')
+    if not re.fullmatch(r'[0-9a-f]{32}', tx) or ref != f'svc-update-build:{tx}':
+        raise UpdateError('Invalid staging record')
+    found = tagged_image_id(ref)
+    if found is not None:
+        if not expected or found != expected:
+            raise UpdateError('Staging identity unknown or changed; manual review required')
+        if containers_using_tag(ref, found):
+            raise UpdateError('Staging tag is used by a container')
+    print(f'{svc["_name"]}: {"remove" if apply else "would remove"} staging record {ref}')
+    if apply:
+        if found is not None:
+            cmd(['docker', 'image', 'rm', '--no-prune', ref])
+            if tagged_image_id(ref) is not None:
+                raise UpdateError('Staging tag still present after cleanup')
+        path.unlink()
+
+
+def list_backups(root, svc):
+    """Read-only inventory; image availability alone does not prove restorability."""
+    parent = root / svc['_name']
+    for path in sorted(parent.glob('*'), reverse=True):
+        if not re.fullmatch(r'\d{8}T\d{6}Z', path.name) or not path.is_dir():
+            continue
+        try:
+            manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+            if (manifest.get('format') != 3 or manifest.get('scope') != 'target'
+                    or manifest.get('service') != svc['_name']
+                    or manifest.get('compose_service') != svc['compose_service']):
+                raise UpdateError('incompatible manifest')
+            ref = manifest.get('old_image_ref') or f'{svc["image"]}:{manifest["old_version"]}'
+            expected = manifest['old_image_id']
+            refs = [ref]
+            if manifest.get('local_image'):
+                refs.append(manifest['local_image'])
+            available = any(tagged_image_id(item) == expected for item in refs)
+            print(f'{path.name}: version={manifest["old_version"]} image={ref} '
+                  f'image_status={"MATCH" if available else "MISSING_OR_CHANGED"}')
+        except (OSError, ValueError, KeyError, UpdateError, subprocess.TimeoutExpired) as exc:
+            print(f'{path.name}: UNKNOWN ({exc})')
+
+
 def remove_temporary_image(ref, expected_id=None):
     try:
         found = tagged_image_id(ref)
@@ -871,6 +935,8 @@ def do_upgrade(conf, svc, candidate, apply=False):
     journal = root / svc['_name'] / 'inflight.json'
     if journal.exists():
         raise UpdateError(f'Existing interrupted transaction: {journal}. Manual review required')
+    if staging_path(root, svc).exists():
+        raise UpdateError('Existing staging record; run cleanup-staging after review')
     local = 'local_build' in svc
     staged_ref = archive_ref = new_ref = new_id = None
     existing_new_id = None
@@ -894,7 +960,11 @@ def do_upgrade(conf, svc, candidate, apply=False):
                     if any(row['Id'] != running for row in containers_using_tag(old_ref, previous_id)):
                         raise UpdateError(f'Local image tag {old_ref} is shared with another container')
                 staged_ref = f'svc-update-build:{uuid.uuid4().hex}'
+                if tagged_image_id(staged_ref) is not None:
+                    raise UpdateError('Unexpected existing staging tag')
+                record_staging(root, svc, staged_ref)
                 new_id = build_candidate(svc, version_file, staged_ref)
+                record_staging(root, svc, staged_ref, new_id)
                 if image_key(old_ref) == image_key(new_ref):
                     archive_ref = f'svc-update-history:{uuid.uuid4().hex}'
                     cmd(['docker', 'image', 'tag', previous_id, archive_ref])
@@ -918,8 +988,19 @@ def do_upgrade(conf, svc, candidate, apply=False):
                  f'Preparation failed: {exc}\nNo new version deployed; target was not stopped.')
         raise
     finally:
-        if staged_ref:
-            remove_temporary_image(staged_ref, new_id)
+        if staged_ref and staging_path(root, svc).exists():
+            # Preserve the ledger if cleanup cannot be verified or deployment is interrupted.
+            if not journal.exists() or committed:
+                try:
+                    found = tagged_image_id(staged_ref)
+                    if found is None:
+                        staging_path(root, svc).unlink()
+                    elif new_id is not None and found == new_id and not containers_using_tag(staged_ref, found):
+                        cmd(['docker', 'image', 'rm', '--no-prune', staged_ref])
+                        if tagged_image_id(staged_ref) is None:
+                            staging_path(root, svc).unlink()
+                except (UpdateError, OSError, subprocess.TimeoutExpired) as exc:
+                    print(f'WARNING: staging cleanup failed: {exc}', file=sys.stderr)
         if archive_ref and not committed and not journal.exists():
             remove_temporary_image(archive_ref, previous_id)
     journal.unlink(missing_ok=True)
@@ -1000,6 +1081,11 @@ def main():
     s.add_argument('service')
     s.add_argument('--backup-id', required=True)
     s.add_argument('--apply', action='store_true')
+    s = sub.add_parser('backups', help='List backup generations and old image availability')
+    s.add_argument('service')
+    s = sub.add_parser('cleanup-staging', help='Review or remove a verified interrupted staging tag')
+    s.add_argument('service')
+    s.add_argument('--apply', action='store_true')
     args = p.parse_args()
     conf = load_config(Path(args.config))
     lock = conf['_backup_root'] / '.svc-update.lock'
@@ -1008,6 +1094,15 @@ def main():
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise UpdateError('Another updater process is running')
+        if args.action in ('backups', 'cleanup-staging'):
+            svc = conf['services'][args.service]
+            if not svc.get('enabled', False):
+                raise UpdateError('Service disabled')
+            if args.action == 'backups':
+                list_backups(conf['_backup_root'], svc)
+            else:
+                recover_staging(conf['_backup_root'], svc, args.apply)
+            return
         if args.action == 'restore':
             svc = conf['services'][args.service]
             if not re.fullmatch(r'\d{8}T\d{6}Z', args.backup_id):
