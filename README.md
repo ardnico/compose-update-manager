@@ -194,6 +194,47 @@ The updater stops **only** `compose_service`, backs up **only the target's** nam
 
 On interrupted transactions, `inflight.json` remains and subsequent updates stop for manual inspection. Restoration checks backup hashes and prior Docker image identity, but multi-mount restore is **not atomic**. This tool does not perform DB migration compatibility checks and is not suitable for all production databases. Health probes check the target service and a configured localhost HTTP endpoint. Email notifications are optional.
 
+### Backup generation retention (manual, opt-in)
+
+Backup deletion is separate from `keep_previous_images` (Docker tag retention).
+Configure **both** of these per service; omit both to disable backup pruning:
+
+```toml
+# Under [services.app], not [services.app.local_build].
+keep_backups = 3
+backup_retention_days = 30
+```
+
+```bash
+sudo svc-update prune-backups app          # Preview only
+sudo svc-update prune-backups app --apply  # Explicit destructive operation
+```
+
+Only complete format-3 backups outside the newest `keep_backups` generations
+AND older than `backup_retention_days` (UTC completion time) are eligible.
+Invalid, incomplete, linked, mounted or unexpected artifacts are preserved.
+The updater verifies the manifest, archive names, checksums and archive readability.
+It refuses pruning unless at least one retained verified generation has a matching
+local image reference; that check does not guarantee successful application restore.
+No Docker images are removed by this command. Existing image retention can
+independently make a backup unrestorable; review both policies together.
+
+The same updater lock serializes backup pruning with updates and restore.
+Unresolved staging/deployment state or an earlier interrupted prune blocks pruning.
+Backup directories must be owned by the updater's effective user, not group/world
+writable, and not shared with other writers. Linked files and mount points are refused.
+Existing backups with group-writable files are retained as unverified; new backup
+versions.env copies are private. Do not change old backup permissions blindly.
+Removal quarantines the selected directory under a hidden `.prune-*` name,
+then unlinks only the verified flat artifacts. A deletion failure can leave a partial
+quarantine; review it manually before retrying. Other generations are not touched.
+Ensure exclusive filesystem and managed Docker tag access throughout pruning;
+the updater lock cannot exclude external operations. No power-loss atomicity guarantee.
+
+**This increment does not call pruning from the timer or after an update.**
+Keep an independent verified backup and review the dry-run immediately before applying.
+See [backup retention acceptance](doc/backup-retention-acceptance.md).
+
 ## Tests
 
 ```bash

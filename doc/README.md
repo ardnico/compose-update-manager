@@ -194,6 +194,32 @@ sudo svc-update --config /path/to/config.toml status
 
 Composeファイルを明示しない場合は、`compose.yaml`、`compose.yml`、`docker-compose.yaml`、`docker-compose.yml` の順で最初に見つかった1つを選びます。オーバーライドファイルも使う運用なら `compose_files = ["compose.yaml", "compose.override.yaml"]` のように順番を指定します。
 
+### バックアップの世代管理
+
+必要な場合のみ、サービス設定に以下の2項目を追加します。
+
+```toml
+keep_backups = 3
+backup_retention_days = 30
+```
+
+最新3世代の検証済みバックアップは日数にかかわらず保持し、それより古く、
+完了日時から30日を超えた世代だけを削除候補とします。
+不正・不完全・リンク・マウント・未知ファイルを含む世代は削除しません。
+保持側にチェックサム検証済みかつ旧イメージIDが一致する世代が最低1つ必要です。
+完全な復元成功を保証するものではありません。
+
+```bash
+sudo svc-update prune-backups app
+sudo svc-update prune-backups app --apply
+```
+
+既定では無効であり、夜間更新からは自動実行しません。
+削除時は他のバックアップ操作やDockerタグ更新を排除してください。
+バックアップ先は実行ユーザー所有かつ他ユーザー書き込み禁止にします。
+中断された削除の `.prune-*` ディレクトリは手動確認が必要です。
+別媒体へのバックアップと復元試験を先に実施してください。
+
 ### 更新ポリシー
 
 追跡するタグの書式は `X.Y.Z` または `X.Y.Z-suffix` です。接尾辞は完全一致するものを選びます。`1.27.4-alpine` からは、`1.27.5-alpine` が候補になり、`1.27.5` や `1.27.5-alpine3.20` は対象外です。ローカル出力の固定タグには `:latest` を使えます。追跡するベースやレジストリ側のタグは数値形式にしてください。

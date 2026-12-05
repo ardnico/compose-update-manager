@@ -147,6 +147,7 @@ def load_config(path):
         keep = svc.get('keep_previous_images')
         if keep is not None and (type(keep) is not int or keep < 0):
             raise UpdateError(f'{name}: keep_previous_images must be a nonnegative integer')
+        retention_policy(svc)
         if not svc.get('enabled', False):
             continue
         if not svc['_dir'].is_dir():
@@ -599,6 +600,7 @@ def backup(svc, root, mounts, old, old_image_id, *, local_image=None, old_image_
     path = root / svc['_name'] / now()
     path.mkdir(parents=True, exist_ok=False, mode=0o700)
     shutil.copy2(svc['_dir'] / 'versions.env', path / 'versions.env')
+    (path / 'versions.env').chmod(0o600)
     records = []
     for index, volume in enumerate(mounts['volumes']):
         archive = f'volume-{index:02d}.tar'
@@ -931,6 +933,196 @@ def list_backups(root, svc):
             print(f'{path.name}: UNKNOWN ({exc})')
 
 
+
+def retention_policy(svc):
+    """Opt-in: both a minimum generation count and minimum age must be set."""
+    keep = svc.get('keep_backups')
+    days = svc.get('backup_retention_days')
+    if keep is None and days is None:
+        return None
+    if type(keep) is not int or keep < 1 or type(days) is not int or not 1 <= days <= 36500:
+        raise UpdateError(f'{svc["_name"]}: set keep_backups >= 1 and backup_retention_days (1..36500)')
+    return keep, days
+
+
+def backup_timestamp(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{8}T\d{6}Z', value):
+        raise UpdateError('invalid backup timestamp')
+    return dt.datetime.strptime(value, '%Y%m%dT%H%M%SZ').replace(tzinfo=dt.timezone.utc)
+
+
+def private_backup_entry(path, *, directory=False):
+    """Reject linked/special or writable-by-other entries in the deletion area."""
+    info = path.lstat()
+    is_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if (not is_type(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022 or (not directory and info.st_nlink != 1)):
+        raise UpdateError(f'unsafe backup entry: {path}')
+    return info
+
+
+def mounted_paths():
+    # Linux mountinfo also lists same-device bind mounts, which ismount can miss.
+    with open('/proc/self/mountinfo', encoding='utf-8') as stream:
+        return {Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]))
+                for line in stream}
+
+
+def inspect_backup_generation(path, svc, timestamp, mounts):
+    """Inspect only exact format-3 flat artifacts; never trust paths from JSON."""
+    info = private_backup_entry(path, directory=True)
+    if any(m == path or path in m.parents for m in mounts):
+        raise UpdateError('generation contains a mount point')
+    entries = {p.name: p for p in path.iterdir()}
+    entry_ids = {}
+    for name, entry in entries.items():
+        item = private_backup_entry(entry)
+        entry_ids[name] = (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+    manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
+    version, expected, ref, local_image = backup_image_identity(manifest, svc)
+    completed = backup_timestamp(manifest.get('created_at'))
+    if not backup_timestamp(path.name) <= completed <= timestamp:
+        raise UpdateError('invalid generation creation time')
+    files = {'manifest.json', 'versions.env'}
+    checksums = {'versions.env': manifest.get('versions_sha256')}
+    for key, prefix in (('volumes', 'volume'), ('binds', 'bind')):
+        rows = manifest.get(key)
+        if not isinstance(rows, list):
+            raise UpdateError(f'invalid {key} records')
+        for row in rows:
+            if not isinstance(row, dict):
+                raise UpdateError(f'invalid {key} record')
+            name = row.get('archive')
+            if not isinstance(name, str) or not re.fullmatch(prefix + r'-[0-9]{2,}\.tar', name) or name in files:
+                raise UpdateError('invalid or duplicate archive name')
+            files.add(name)
+            checksums[name] = row.get('sha256')
+            if key == 'volumes' and (not isinstance(row.get('volume'), str) or not row['volume']):
+                raise UpdateError('invalid named volume')
+            if key == 'binds' and (not isinstance(row.get('source'), str)
+                                    or not Path(row['source']).is_absolute()
+                                    or row.get('kind') not in ('file', 'directory')):
+                raise UpdateError('invalid bind record')
+    if set(entries) != files:
+        raise UpdateError('missing or unexpected generation files')
+    for name, digest in checksums.items():
+        if (not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                or sha256(entries[name]) != digest):
+            raise UpdateError(f'checksum mismatch: {name}')
+    if parse_env(entries['versions.env']).get(svc['version_variable']) != version:
+        raise UpdateError('backup version does not match manifest')
+    # Validate archives before considering this generation complete.
+    for name in files - {'manifest.json', 'versions.env'}:
+        if name.startswith('bind-'):
+            verify_bind_archive(entries[name])
+        else:
+            with tarfile.open(entries[name], 'r') as archive:
+                for member in archive.getmembers():
+                    if member.name.startswith('/') or '..' in Path(member.name).parts:
+                        raise UpdateError('unsafe volume archive path')
+    return {'path': path, 'completed': completed, 'files': sorted(files),
+            'identity': (info.st_dev, info.st_ino), 'entries': entry_ids,
+            'manifest_sha256': sha256(entries['manifest.json']), 'checksums': checksums, 'id': expected,
+            'refs': [ref] + ([local_image] if local_image is not None else [])}
+
+
+def remove_backup_generation(parent, row):
+    """Quarantine first, then unlink only verified flat entries, never recursively."""
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        name = row['path'].name
+        with_generation = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            info = os.fstat(with_generation)
+            if (info.st_dev, info.st_ino) != row['identity']:
+                raise UpdateError('generation changed before removal')
+            if set(os.listdir(with_generation)) != set(row['files']):
+                raise UpdateError('generation contents changed before removal')
+            for file in row['files']:
+                info = os.stat(file, dir_fd=with_generation, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.geteuid() or info.st_mode & 0o022
+                        or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                        != row['entries'][file]):
+                    raise UpdateError('generation contains unsafe or changed file')
+            quarantine = f'.prune-{name}-{uuid.uuid4().hex}'
+            os.rename(name, quarantine, src_dir_fd=fd, dst_dir_fd=fd)
+            moved = os.stat(quarantine, dir_fd=fd, follow_symlinks=False)
+            if (moved.st_dev, moved.st_ino) != row['identity']:
+                raise UpdateError('generation changed during quarantine')
+            os.fsync(fd)
+            # A failure leaves the hidden quarantine for manual review.
+            for file in row['files']:
+                os.unlink(file, dir_fd=with_generation)
+            os.rmdir(quarantine, dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            os.close(with_generation)
+    finally:
+        os.close(fd)
+
+
+def prune_backups(root, svc, apply=False):
+    policy = retention_policy(svc)
+    if policy is None:
+        print(f'{svc["_name"]}: backup retention disabled')
+        return
+    parent = root / svc['_name']
+    private_backup_entry(root, directory=True)
+    if not os.path.lexists(parent):
+        print(f'{svc["_name"]}: no backups')
+        return
+    private_backup_entry(parent, directory=True)
+    if any(os.path.lexists(parent / name) for name in ('inflight.json', 'staging.json')):
+        raise UpdateError('Unresolved transaction: backup pruning refused')
+    if any(parent.glob('.prune-*')):
+        raise UpdateError('Interrupted backup pruning: inspect quarantine before proceeding')
+    keep, days = policy
+    timestamp = dt.datetime.now(dt.timezone.utc)
+    cutoff = timestamp - dt.timedelta(days=days)
+    mounts = mounted_paths()
+    if parent in mounts:
+        raise UpdateError('backup service directory is a mount point')
+    complete = []
+    for path in sorted(parent.iterdir(), reverse=True):
+        if not re.fullmatch(r'\d{8}T\d{6}Z', path.name):
+            continue
+        try:
+            complete.append(inspect_backup_generation(path, svc, timestamp, mounts))
+        except (UpdateError, OSError, ValueError, KeyError, tarfile.TarError) as exc:
+            print(f'{path.name}: KEEP_UNVERIFIED ({exc})')
+    complete.sort(key=lambda row: (row['completed'], row['path'].name), reverse=True)
+    retained, candidates = [], []
+    for index, row in enumerate(complete):
+        if index < keep or row['completed'] >= cutoff:
+            retained.append(row)
+            print(f'{row["path"].name}: KEEP')
+        else:
+            candidates.append(row)
+    if not candidates:
+        print(f'{svc["_name"]}: no eligible backup generations')
+        return
+    # A matching image and validated artifacts among retained generations are
+    # necessary but do not prove that application restoration will succeed.
+    if not any(tagged_image_id(ref) == row['id'] for row in retained for ref in row['refs']):
+        raise UpdateError('No retained verified generation with a matching local image; pruning refused')
+    for row in candidates:
+        print(f'{row["path"].name}: {"PRUNING" if apply else "WOULD_PRUNE"}')
+        if apply:
+            # Revalidate before mutating each generation, including its name and contents.
+            checked = inspect_backup_generation(row['path'], svc, timestamp, mounted_paths())
+            if checked != row:
+                raise UpdateError('Backup generation changed during pruning')
+            # Recheck retained backup and image availability; do not depend on a
+            # generation that has disappeared or changed since planning.
+            if not any(inspect_backup_generation(item['path'], svc, timestamp, mounted_paths()) == item
+                       and any(tagged_image_id(ref) == item['id'] for ref in item['refs'])
+                       for item in retained):
+                raise UpdateError('Retained verified generation changed; pruning refused')
+            remove_backup_generation(parent, row)
+            print(f'{row["path"].name}: PRUNED')
+
+
 def remove_temporary_image(ref, expected_id=None):
     try:
         found = tagged_image_id(ref)
@@ -1101,6 +1293,9 @@ def main():
     s.add_argument('--apply', action='store_true')
     s = sub.add_parser('backups', help='List backup generations and old image availability')
     s.add_argument('service')
+    s = sub.add_parser('prune-backups', help='Preview or explicitly prune expired backup generations')
+    s.add_argument('service')
+    s.add_argument('--apply', action='store_true')
     s = sub.add_parser('cleanup-staging', help='Review or remove a verified interrupted staging tag')
     s.add_argument('service')
     s.add_argument('--apply', action='store_true')
@@ -1114,12 +1309,14 @@ def main():
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise UpdateError('Another updater process is running')
-        if args.action in ('backups', 'cleanup-staging'):
+        if args.action in ('backups', 'cleanup-staging', 'prune-backups'):
             svc = conf['services'][args.service]
             if not svc.get('enabled', False):
                 raise UpdateError('Service disabled')
             if args.action == 'backups':
                 list_backups(conf['_backup_root'], svc)
+            elif args.action == 'prune-backups':
+                prune_backups(conf['_backup_root'], svc, args.apply)
             else:
                 recover_staging(conf['_backup_root'], svc, args.apply, exclusive_docker=args.exclusive_docker)
             return
