@@ -117,13 +117,13 @@ class TargetOnly(unittest.TestCase):
             (path / 'versions.env').write_text(old_versions)
             manifest = {'format': 3, 'scope': 'target', 'service': 'nginx',
                         'compose_service': 'nginx', 'old_version': '1.2.3',
-                        'old_image_id': 'sha256:old', 'versions_sha256': mod.sha256(path / 'versions.env'),
+                        'old_image_id': 'sha256:' + 'a' * 64, 'versions_sha256': mod.sha256(path / 'versions.env'),
                         'volumes': [], 'binds': []}
             (path / 'manifest.json').write_text(json.dumps(manifest))
             svc = {'_name': 'nginx', '_dir': root, 'compose_service': 'nginx', 'image': 'nginx', 'version_variable': 'NGINX_VERSION'}
             events = []
             with patch.object(mod, 'compose', side_effect=lambda _svc, *args, **kwargs: events.append(args)), \
-                 patch.object(mod, 'cmd', return_value='sha256:old'), \
+                 patch.object(mod, 'cmd', return_value='sha256:' + 'a' * 64), \
                  patch.object(mod, 'health'):
                 mod.restore(svc, path)
             self.assertEqual((root / 'versions.env').read_text(), 'NGINX_VERSION=1.2.3\nAPP_VERSION=2.1.0\n')

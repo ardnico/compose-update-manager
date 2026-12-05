@@ -18,7 +18,7 @@ Compose target:
       args:
         BASE_IMAGE: busybox:${APP_BASE_VERSION}
 
-versions.env contains APP_BASE_VERSION with an existing exact numeric tag. Create an empty .env if needed. Configure image = "busybox", version_variable = "APP_BASE_VERSION", compose_service = "app", policy = "patch", auto_update = false, and [services.app.local_build] base_argument = "BASE_IMAGE". Use a real HTTP-serving test application and a localhost health endpoint. Optional require_clean_git = true rejects dirty Git trees and checks HEAD before and after build. It does not freeze files, ignored content, external contexts or dependencies. Exclude runtime data and secrets from the build context using .dockerignore.
+versions.env contains APP_BASE_VERSION with an existing exact numeric tag. Create an empty .env if needed. Configure image = "busybox", version_variable = "APP_BASE_VERSION", compose_service = "app", policy = "patch", auto_update = false, and [services.app.local_build] base_argument = "BASE_IMAGE". For v0.5 transaction recovery and later, also add exclusive_staging_namespace = true to each local_build table only in the isolated daemon (reserve svc-update-build:* for the updater). Use a real HTTP-serving test application and a localhost health endpoint. Optional require_clean_git = true rejects dirty Git trees and checks HEAD before and after build. It does not freeze files, ignored content, external contexts or dependencies. Exclude runtime data and secrets from the build context using .dockerignore.
 
 ## Required cases
 

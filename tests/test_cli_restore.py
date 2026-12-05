@@ -33,7 +33,7 @@ class CliRestore(unittest.TestCase):
                 tar.add(data / 'record', arcname='record')
             manifest = {'format': 3, 'scope': 'target', 'service': 'app',
                         'compose_service': 'app', 'old_version': '1.2.3',
-                        'old_image_id': 'sha256:old',
+                        'old_image_id': 'sha256:' + 'a' * 64,
                         'versions_sha256': mod.sha256(archive / 'versions.env'),
                         'volumes': [{'volume': 'app_data', 'archive': 'volume.tar',
                                      'sha256': mod.sha256(archive / 'volume.tar')}],
@@ -57,7 +57,7 @@ directory = "{root}"
 ''')
             with patch.object(sys, 'argv', ['svc-update', '--config', str(config), 'restore',
                                             'app', '--backup-id', archive.name, '--apply']), \
-                 patch.object(mod, 'tagged_image_id', return_value='sha256:old'), \
+                 patch.object(mod, 'tagged_image_id', return_value='sha256:' + 'a' * 64), \
                  patch.object(mod, 'compose') as compose, \
                  patch.object(mod, 'cmd') as command, \
                  patch.object(mod, 'health') as health, \

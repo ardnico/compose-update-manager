@@ -128,6 +128,8 @@ health_url = "http://127.0.0.1:18081/"
 
 [services.app.local_build]
 base_argument = "BASE_IMAGE"
+# Required for applied local builds; see ownership requirement below.
+exclusive_staging_namespace = true
 ```
 
 Set `APP_BASE_VERSION=1.34.0` in `versions.env`. Pass the full base reference through `build.args` and use that argument in the Dockerfile's `FROM`. [Dockerfile ARG and FROM](https://docs.docker.com/reference/dockerfile/#understand-how-arg-and-from-interact)
@@ -150,6 +152,39 @@ FROM ${BASE_IMAGE}
 Run `svc-update check app` to see the next eligible base tag and `svc-update upgrade app --apply` to rebuild and deploy. The updater builds only the configured service with `docker compose build --pull` under a temporary tag before stopping the current container. Fixed local tags such as `my-app:latest` stay the same in Compose. The updater saves their previous images under `svc-update-history:` tags and can put the saved image back under the Compose tag during a restore. You can also use a versioned output such as `my-app:release-${APP_BASE_VERSION}`, in which case the previous version keeps its own tag. [Docker Compose build](https://docs.docker.com/reference/cli/docker/compose/build/)
 
 The output repository must differ from the base repository. The target may update its output tag and the configured base argument. Other Compose settings stay independent of the tracked version. A managed build must use a single Compose service output.
+
+### Staging recovery and Docker ownership
+
+Applied local builds now require `local_build.exclusive_staging_namespace = true`.
+Set it only if the updater exclusively owns the `svc-update-build:*` namespace:
+no external build, retag, container creation, deletion or prune may touch its staging tags
+during a transaction. This is an operator-enforced prerequisite, not a Docker lock.
+Omitting it leaves check/dry-run available but refuses applied local builds before Docker changes.
+
+After an interrupted deployment, restore and verify first, then inspect the recorded tag:
+
+```bash
+sudo svc-update cleanup-staging app
+sudo svc-update backups app
+```
+
+If the tag is absent, `cleanup-staging app --apply` can clear the ledger.
+If the tag exists, ordinary `--apply` refuses deletion even when the ID matches.
+Only after excluding all competing Docker operations for the duration of cleanup, run:
+
+```bash
+sudo svc-update cleanup-staging app --apply --exclusive-docker
+```
+
+Do not pass this flag on a daemon where such exclusion cannot be guaranteed.
+The Docker image deletion API has no expected-ID compare-and-delete operation.
+The flag is an explicit assertion, not an enforced lock; ID checks cannot close the
+last race before deletion. Managed output/history tags likewise require coordination
+with external Docker writers during normal upgrade, rollback and retention.
+If identity is missing or different, a container uses the staging tag, or deployment
+is still interrupted, cleanup refuses even with the flag. Never use bulk prune for recovery.
+`backups` is read-only: malformed identity fields report UNKNOWN per generation;
+MATCH confirms only image reference/ID, not backup integrity.
 
 ## Backups, no-deps and compatibility
 

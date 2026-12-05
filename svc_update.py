@@ -30,6 +30,7 @@ POLICIES = {'patch', 'minor', 'major', 'any', 'latest'}
 COMPOSE_NAMES = ('compose.yaml', 'compose.yml', 'docker-compose.yaml', 'docker-compose.yml')
 VARIABLE = re.compile(r'^[A-Z][A-Z0-9_]*$')
 SAFE_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_.-]*$')
+IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 LOCAL_IMAGE = re.compile(r'(?:[a-z0-9.-]+:\d+/)?[a-z0-9][a-z0-9._/-]*(?::[\w][A-Za-z0-9_.-]{0,127})?', re.ASCII)
 
 class UpdateError(RuntimeError):
@@ -169,6 +170,8 @@ def load_config(path):
             build = svc['local_build']
             if not isinstance(build, dict) or not VARIABLE.fullmatch(str(build.get('base_argument', ''))):
                 raise UpdateError(f'{name}: set local_build.base_argument to a Dockerfile ARG name')
+            if type(build.get('exclusive_staging_namespace', False)) is not bool:
+                raise UpdateError(f'{name}: local_build.exclusive_staging_namespace must be a boolean')
     return conf
 
 
@@ -565,13 +568,10 @@ def build_source_revision(svc, version_file):
 
 def build_candidate(svc, version_file, staged_ref):
     # A separate output tag keeps the currently deployed tag available until backup completes.
-    revision = build_source_revision(svc, version_file)
     overlay = version_file.with_name('build.json')
     overlay.write_text(json.dumps({'services': {svc['compose_service']: {'image': staged_ref}}}), encoding='utf-8')
     compose(svc, 'build', '--pull', svc['compose_service'], version_file=version_file,
             extra_files=(overlay,), timeout=3600)
-    if revision is not None and build_source_revision(svc, version_file) != revision:
-        raise UpdateError('Local build Git revision changed during build')
     return image_id(staged_ref)
 
 def archive_bind(source, destination):
@@ -663,15 +663,33 @@ def replace_bind_from_archive(archive, source, expected_kind):
             shutil.rmtree(staging)
 
 
+def backup_image_identity(manifest, svc):
+    """Validate identity fields shared by inventory and destructive restore."""
+    if (not isinstance(manifest, dict) or type(manifest.get('format')) is not int
+            or manifest['format'] != 3 or manifest.get('scope') != 'target'
+            or manifest.get('service') != svc['_name']
+            or manifest.get('compose_service') != svc['compose_service']):
+        raise UpdateError('Incompatible backup scope or manifest (format/service)')
+    version = manifest.get('old_version')
+    expected = manifest.get('old_image_id')
+    if not isinstance(version, str) or not VERSION.fullmatch(version):
+        raise UpdateError('invalid old_version')
+    if not isinstance(expected, str) or not IMAGE_ID.fullmatch(expected):
+        raise UpdateError('invalid old_image_id')
+    ref = manifest.get('old_image_ref', f'{svc["image"]}:{version}')
+    refs = [ref]
+    if 'local_image' in manifest:
+        refs.append(manifest['local_image'])
+    if any(not isinstance(item, str) or not LOCAL_IMAGE.fullmatch(item) for item in refs):
+        raise UpdateError('invalid image reference')
+    return version, expected, ref, manifest.get('local_image')
+
+
 def restore(svc, path, with_versions=True, allowed_roots=(), backup_root=None):
     path = path.resolve()
     manifest_path = path / 'manifest.json'
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-    if manifest['service'] != svc['_name']:
-        raise UpdateError('Wrong backup service')
-    if (manifest.get('format') != 3 or manifest.get('scope') != 'target'
-            or manifest.get('compose_service') != svc['compose_service']):
-        raise UpdateError('Incompatible backup scope; v0.2 full-stack archives require old recovery procedure')
+    _, expected_id, old_ref, local_image = backup_image_identity(manifest, svc)
     if sha256(path / 'versions.env') != manifest['versions_sha256']:
         raise UpdateError('Backup versions checksum mismatch')
     if with_versions:
@@ -680,9 +698,6 @@ def restore(svc, path, with_versions=True, allowed_roots=(), backup_root=None):
             raise UpdateError('Backup version does not match manifest')
         if key not in parse_env(svc['_dir'] / 'versions.env'):
             raise UpdateError('Managed version variable missing from current configuration')
-    expected_id = manifest['old_image_id']
-    old_ref = manifest.get('old_image_ref', f'{svc["image"]}:{manifest["old_version"]}')
-    local_image = manifest.get('local_image')
     if local_image is not None:
         if with_versions:
             with candidate_env(svc, manifest['old_version']) as versions:
@@ -861,28 +876,37 @@ def record_staging(root, svc, ref, image=None):
     return path
 
 
-def recover_staging(root, svc, apply=False):
-    """Remove only a recorded, verified staging tag. Never remove history tags."""
+def recover_staging(root, svc, apply=False, *, exclusive_docker=False, committed=False):
+    """Clear an absent tag, or remove a verified tag under an explicit exclusive-access contract."""
     path = staging_path(root, svc)
     if not path.exists():
         print(f'{svc["_name"]}: no staging record')
         return
-    if (path.parent / 'inflight.json').exists():
+    if not committed and (path.parent / 'inflight.json').exists():
         raise UpdateError('Interrupted deployment: restore and verify before staging cleanup')
     row = json.loads(path.read_text(encoding='utf-8'))
-    tx = row.get('transaction_id', '')
-    ref = row.get('ref', '')
+    if not isinstance(row, dict):
+        raise UpdateError('Invalid staging record')
+    tx = row.get('transaction_id')
+    ref = row.get('ref')
     expected = row.get('id')
-    if not re.fullmatch(r'[0-9a-f]{32}', tx) or ref != f'svc-update-build:{tx}':
+    if not isinstance(tx, str) or not re.fullmatch(r'[0-9a-f]{32}', tx) or ref != f'svc-update-build:{tx}':
         raise UpdateError('Invalid staging record')
     found = tagged_image_id(ref)
     if found is not None:
-        if not expected or found != expected:
+        if not isinstance(expected, str) or not IMAGE_ID.fullmatch(expected) or found != expected:
             raise UpdateError('Staging identity unknown or changed; manual review required')
         if containers_using_tag(ref, found):
             raise UpdateError('Staging tag is used by a container')
+        if apply and not exclusive_docker:
+            raise UpdateError('Staging removal requires exclusive Docker access; '
+                              'exclude other writers and use --exclusive-docker')
     print(f'{svc["_name"]}: {"remove" if apply else "would remove"} staging record {ref}')
     if apply:
+        # Recheck detected changes, but this is NOT atomic compare-and-delete.
+        # Exclusive ownership must be ensured externally, including during rm.
+        if tagged_image_id(ref) != found:
+            raise UpdateError('Staging identity changed during cleanup; manual review required')
         if found is not None:
             cmd(['docker', 'image', 'rm', '--no-prune', ref])
             if tagged_image_id(ref) is not None:
@@ -898,17 +922,10 @@ def list_backups(root, svc):
             continue
         try:
             manifest = json.loads((path / 'manifest.json').read_text(encoding='utf-8'))
-            if (manifest.get('format') != 3 or manifest.get('scope') != 'target'
-                    or manifest.get('service') != svc['_name']
-                    or manifest.get('compose_service') != svc['compose_service']):
-                raise UpdateError('incompatible manifest')
-            ref = manifest.get('old_image_ref') or f'{svc["image"]}:{manifest["old_version"]}'
-            expected = manifest['old_image_id']
-            refs = [ref]
-            if manifest.get('local_image'):
-                refs.append(manifest['local_image'])
+            version, expected, ref, local_image = backup_image_identity(manifest, svc)
+            refs = [ref] + ([local_image] if local_image is not None else [])
             available = any(tagged_image_id(item) == expected for item in refs)
-            print(f'{path.name}: version={manifest["old_version"]} image={ref} '
+            print(f'{path.name}: version={version} image={ref} '
                   f'image_status={"MATCH" if available else "MISSING_OR_CHANGED"}')
         except (OSError, ValueError, KeyError, UpdateError, subprocess.TimeoutExpired) as exc:
             print(f'{path.name}: UNKNOWN ({exc})')
@@ -938,6 +955,9 @@ def do_upgrade(conf, svc, candidate, apply=False):
     if staging_path(root, svc).exists():
         raise UpdateError('Existing staging record; run cleanup-staging after review')
     local = 'local_build' in svc
+    if local and svc['local_build'].get('exclusive_staging_namespace') is not True:
+        raise UpdateError('Local build requires exclusive_staging_namespace = true; '
+                          'reserve svc-update-build:* for this updater and exclude other Docker writers to it')
     staged_ref = archive_ref = new_ref = new_id = None
     existing_new_id = None
     committed = False
@@ -959,12 +979,15 @@ def do_upgrade(conf, svc, candidate, apply=False):
                     running = target_container(svc)['Id']
                     if any(row['Id'] != running for row in containers_using_tag(old_ref, previous_id)):
                         raise UpdateError(f'Local image tag {old_ref} is shared with another container')
+                revision = build_source_revision(svc, version_file)
                 staged_ref = f'svc-update-build:{uuid.uuid4().hex}'
                 if tagged_image_id(staged_ref) is not None:
                     raise UpdateError('Unexpected existing staging tag')
                 record_staging(root, svc, staged_ref)
                 new_id = build_candidate(svc, version_file, staged_ref)
                 record_staging(root, svc, staged_ref, new_id)
+                if revision is not None and build_source_revision(svc, version_file) != revision:
+                    raise UpdateError('Local build Git revision changed during build')
                 if image_key(old_ref) == image_key(new_ref):
                     archive_ref = f'svc-update-history:{uuid.uuid4().hex}'
                     cmd(['docker', 'image', 'tag', previous_id, archive_ref])
@@ -992,14 +1015,9 @@ def do_upgrade(conf, svc, candidate, apply=False):
             # Preserve the ledger if cleanup cannot be verified or deployment is interrupted.
             if not journal.exists() or committed:
                 try:
-                    found = tagged_image_id(staged_ref)
-                    if found is None:
-                        staging_path(root, svc).unlink()
-                    elif new_id is not None and found == new_id and not containers_using_tag(staged_ref, found):
-                        cmd(['docker', 'image', 'rm', '--no-prune', staged_ref])
-                        if tagged_image_id(staged_ref) is None:
-                            staging_path(root, svc).unlink()
-                except (UpdateError, OSError, subprocess.TimeoutExpired) as exc:
+                    recover_staging(root, svc, apply=True, exclusive_docker=True,
+                                    committed=committed)
+                except (UpdateError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
                     print(f'WARNING: staging cleanup failed: {exc}', file=sys.stderr)
         if archive_ref and not committed and not journal.exists():
             remove_temporary_image(archive_ref, previous_id)
@@ -1086,6 +1104,8 @@ def main():
     s = sub.add_parser('cleanup-staging', help='Review or remove a verified interrupted staging tag')
     s.add_argument('service')
     s.add_argument('--apply', action='store_true')
+    s.add_argument('--exclusive-docker', action='store_true',
+                   help='Assert other Docker writers are excluded throughout staging removal')
     args = p.parse_args()
     conf = load_config(Path(args.config))
     lock = conf['_backup_root'] / '.svc-update.lock'
@@ -1101,7 +1121,7 @@ def main():
             if args.action == 'backups':
                 list_backups(conf['_backup_root'], svc)
             else:
-                recover_staging(conf['_backup_root'], svc, args.apply)
+                recover_staging(conf['_backup_root'], svc, args.apply, exclusive_docker=args.exclusive_docker)
             return
         if args.action == 'restore':
             svc = conf['services'][args.service]

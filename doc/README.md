@@ -138,6 +138,8 @@ health_url = "http://127.0.0.1:18081/"
 
 [services.local-demo.local_build]
 base_argument = "BASE_IMAGE"
+# svc-update-build:* を本ツール専用にできる場合のみ有効にする
+exclusive_staging_namespace = true
 ```
 
 ```bash
@@ -187,6 +189,7 @@ sudo svc-update --config /path/to/config.toml status
 | `archive_image` | 名前付きボリュームのアーカイブ・復元に使うイメージ。既定は `busybox:1.36.1`。 |
 | `health_url` | 実更新・復元の確認に使うHTTP URL。ホスト側から `127.0.0.1` または `localhost` でアクセスでき、HTTP 200を返すURLを指定します。Docker側にヘルスチェックがある場合は、その結果も `healthy` になる必要があります。 |
 | `health_timeout_seconds` | ヘルスチェックの待機時間。既定は `150` 秒。 |
+| `local_build.exclusive_staging_namespace` | 実更新に必須。svc-update-build:* を他の Docker 操作から排他できる場合のみ true。Docker 自体をロックする機能ではありません。 |
 | `local_build.base_argument` | Dockerfileへベースイメージの参照を渡すComposeのビルド引数名。この設定を追加するとローカルビルドモードで動作します。 |
 
 Composeファイルを明示しない場合は、`compose.yaml`、`compose.yml`、`docker-compose.yaml`、`docker-compose.yml` の順で最初に見つかった1つを選びます。オーバーライドファイルも使う運用なら `compose_files = ["compose.yaml", "compose.override.yaml"]` のように順番を指定します。

@@ -19,7 +19,7 @@ class PreparationFailure(unittest.TestCase):
             versions.write_text('BASE_VERSION=1.2.3\n')
             svc = {'_dir': root, '_name': 'app', 'image': 'busybox',
                    'version_variable': 'BASE_VERSION', 'compose_service': 'app',
-                   'local_build': {'base_argument': 'BASE_IMAGE'}}
+                   'local_build': {'base_argument': 'BASE_IMAGE', 'exclusive_staging_namespace': True}}
             conf = {'_backup_root': root / 'backup', 'global': {}}
             with patch.object(mod, 'compose_config', return_value={}), \
                  patch.object(mod, 'inspect_stack', return_value={'volumes': [], 'binds': []}), \
