@@ -31,7 +31,7 @@ class Interrupted(unittest.TestCase):
                     'image': 'busybox', 'version_variable': 'APP_VERSION',
                     'health_url': 'http://127.0.0.1:1234/', 'enabled': True}
         self.conf = {'_backup_root': self.root / 'backups', 'global': {}, 'services': {'app': self.svc}}
-        self.conf['_backup_root'].mkdir()
+        self.conf['_backup_root'].mkdir(mode=0o700)
         self.journal = self.conf['_backup_root'] / 'app' / 'inflight.json'
         self.previous = mod.ImageVersion('1.2.3', 'busybox:1.2.3', OLD)
         self.upcoming = mod.ImageVersion('1.2.4', 'busybox:1.2.4', NEW)
@@ -129,12 +129,13 @@ class Interrupted(unittest.TestCase):
     def committed_fixture(self):
         name = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
         path = self.journal.parent / name
-        path.mkdir(parents=True)
-        (path / 'versions.env').write_text('APP_VERSION=1.2.3\n')
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.mkdir(mode=0o700)
+        mod.atom_write(path / 'versions.env', 'APP_VERSION=1.2.3\n')
         manifest = {'format': 3, 'scope': 'target', 'service': 'app', 'compose_service': 'app',
                     'created_at': name, 'old_version': '1.2.3', 'old_image_id': OLD,
                     'versions_sha256': mod.sha256(path / 'versions.env'), 'volumes': [], 'binds': []}
-        (path / 'manifest.json').write_text(json.dumps(manifest))
+        mod.atom_write(path / 'manifest.json', json.dumps(manifest))
         self.journal_stage('committed', backup=str(path), committed_container=NEW_CID)
         mod.replace_env(self.project / 'versions.env', 'APP_VERSION', '1.2.4')
         return path
@@ -221,7 +222,8 @@ health_url = "http://127.0.0.1:1234/"
 
     def test_verified_deployment_history_error_never_rolls_back(self):
         path = self.journal.parent / 'backup'
-        path.mkdir(parents=True)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.mkdir(mode=0o700)
         with patch.object(mod, 'compose_config', side_effect=self.config), \
              patch.object(mod, 'compose'), patch.object(mod, 'backup', return_value=path), \
              patch.object(mod, 'health', return_value=NEW_CID), \

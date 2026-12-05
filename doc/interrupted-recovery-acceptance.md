@@ -1,7 +1,8 @@
 # Interrupted recovery acceptance (v0.5 increment 3)
 
 Base: 3ea7ec510d0b73b572f6dcc39b85e8f55ae84b53, backup retention implementation.
-Phase 2 live acceptance is not yet reported. Do not release this branch before
+Initial cumulative live acceptance: a74ff14933a8d6c053e779e1ce18578e09fb5baa,
+35 PASS / 1 FAIL (R08) / 0 BLOCKED; all A01–A08 passed. Do not release this branch before
 PR #4 and all prior increments are integrated and accepted. No production changes.
 
 ## Scope and safety contract
@@ -21,7 +22,8 @@ notification delivery is best effort, not exactly-once. No power-loss guarantee.
 ## Preconditions
 
 Use disposable Docker/systemd and SMTP fixtures from the previous acceptance.
-Run all 56 unit tests, syntax and installer checks, then all 28 previous cases
+Run all 61 unit tests under umask 0002, 0022 and 0077, syntax and installer checks,
+then all 28 previous cases
 (01–13, T01–T07, R01–R08). Record exact commit, commands, exit codes, hashes,
 container/image IDs, event traces, notifications and journal contents.
 Do not alter product code. Existing tests should use auto_recover=false unless

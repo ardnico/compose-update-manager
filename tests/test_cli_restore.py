@@ -1,6 +1,7 @@
 """CLI regression: real TOML, real bind archive, mocked Docker boundary."""
 import importlib.util
 import json
+import stat
 from pathlib import Path
 import sys
 import tarfile
@@ -24,6 +25,8 @@ class CliRestore(unittest.TestCase):
             (root / 'compose.yaml').write_text('services: {}')
             versions = root / 'versions.env'
             versions.write_text('APP_VERSION=1.2.4\nOTHER_VERSION=2.0.1\n')
+            versions.chmod(0o664)
+            before = versions.stat()
             backups = root / 'backups'
             archive = backups / 'app' / '20261204T000000Z'
             archive.mkdir(parents=True)
@@ -66,6 +69,9 @@ directory = "{root}"
             self.assertEqual((data / 'record').read_text(), 'old')
             self.assertFalse((data / 'extra').exists())
             self.assertEqual(versions.read_text(), 'APP_VERSION=1.2.3\nOTHER_VERSION=2.0.1\n')
+            after = versions.stat()
+            self.assertEqual(stat.S_IMODE(after.st_mode), 0o664)
+            self.assertEqual((after.st_uid, after.st_gid), (before.st_uid, before.st_gid))
             self.assertFalse(journal.exists())
             self.assertEqual(compose.call_args_list[0].args[1:], ('stop', 'app'))
             self.assertIn('--no-deps', compose.call_args_list[-1].args)

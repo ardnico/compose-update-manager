@@ -261,7 +261,11 @@ Unresolved staging/deployment state or an earlier interrupted prune blocks pruni
 Backup directories must be owned by the updater's effective user, not group/world
 writable, and not shared with other writers. Linked files and mount points are refused.
 Existing backups with group-writable files are retained as unverified; new backup
-versions.env copies are private. Do not change old backup permissions blindly.
+artifacts (including versions.env and archives) use mode 0600 inside private
+0700 generation directories. Project versions.env updates and restore preserve
+the existing POSIX mode, UID and GID; the temporary candidate file stays 0600.
+Atomic replacement does not preserve inode identity, extended ACLs or xattrs.
+Do not change old backup permissions blindly.
 Removal quarantines the selected directory under a hidden `.prune-*` name,
 then unlinks only the verified flat artifacts. A deletion failure can leave a partial
 quarantine; review it manually before retrying. Other generations are not touched.

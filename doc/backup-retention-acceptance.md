@@ -35,6 +35,15 @@ R06. Inject an unlink failure after selecting and renaming an expired generation
 R07. Verify a timer/update with retention configured does not invoke backup pruning. Apply is the only deletion path. Run successful local build with both policies configured; previous checked backup and its data remain. Existing SMTP/timer case remains gated on 01–12.
 
 R08. Verify service-directory symlink and group/world-writable directory refusal, and generation file permission preservation. New backups' versions.env copy is mode 0600 even if project versions.env is group-writable; source file mode unchanged. No effects on backups of other services.
+For the phase-3 R08 regression, use a disposable project versions.env owned by a
+non-updater UID/GID with mode 0664 (also test 0640), run the updater as root,
+and capture stat -c '%a %u %g' before and after successful update, automatic
+rollback and explicit restore. All three must preserve the original mode, UID
+and GID while changing only the intended version variable. Confirm candidate
+and backup env files are 0600, all new backup archive/manifest files are 0600
+and newly created backup root/service/generation directories are 0700, including
+under umask 0002. Do not repair insecure existing entries or relax validation.
+Extended ACLs, xattrs and inode identity are outside this POSIX metadata contract.
 
 ## Known limits
 Backup age is based on UTC completion timestamp, not mtime. Checksum/ID verification is not an end-to-end recovery guarantee. Independent Docker history pruning can make older backups unusable.

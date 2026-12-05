@@ -46,15 +46,22 @@ class ImageVersion(NamedTuple):
 def now():
     return dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
 
-def atom_write(path, data, mode=0o600):
+def atom_write(path, data, mode=0o600, *, owner=None):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temp = path.with_name(path.name + '.tmp.' + str(os.getpid()))
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         with os.fdopen(fd, 'w', encoding='utf-8') as out:
             out.write(data)
             out.flush()
+            # Apply ownership first: chown can clear special mode bits.
+            if owner is not None:
+                info = os.fstat(out.fileno())
+                if (info.st_uid, info.st_gid) != owner:
+                    os.fchown(out.fileno(), *owner)
+            # Explicit mode is not filtered by the process umask.
+            os.fchmod(out.fileno(), mode)
             os.fsync(out.fileno())
         os.replace(temp, path)
     finally:
@@ -87,6 +94,7 @@ def parse_env(path):
     return pairs
 
 def replace_env(path, key, value):
+    metadata = path.stat()
     lines = path.read_text(encoding='utf-8').splitlines()
     count = 0
     for index, line in enumerate(lines):
@@ -95,7 +103,8 @@ def replace_env(path, key, value):
             count += 1
     if count != 1:
         raise UpdateError(f'Expected one {key} entry in {path}; found {count}')
-    atom_write(path, '\n'.join(lines) + '\n')
+    atom_write(path, '\n'.join(lines) + '\n', stat.S_IMODE(metadata.st_mode),
+               owner=(metadata.st_uid, metadata.st_gid))
 
 def parse_version(tag):
     """(major, minor, patch), exact flavor. Qualifiers are immutable flavors, not SemVer pre-releases."""
@@ -130,7 +139,7 @@ def load_config(path):
     with path.open('rb') as fh:
         conf = tomllib.load(fh)
     root = Path(conf['global']['backup_root']).resolve()
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     conf['_backup_root'] = root
     allowlist = conf['global'].get('allowed_bind_roots', [])
     if not isinstance(allowlist, list) or any(not isinstance(v, str) for v in allowlist):
@@ -600,7 +609,9 @@ def verify_bind_archive(archive):
 
 def backup(svc, root, mounts, old, old_image_id, *, local_image=None, old_image_ref=None):
     path = root / svc['_name'] / now()
-    path.mkdir(parents=True, exist_ok=False, mode=0o700)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.mkdir(exist_ok=True, mode=0o700)
+    path.mkdir(exist_ok=False, mode=0o700)
     shutil.copy2(svc['_dir'] / 'versions.env', path / 'versions.env')
     (path / 'versions.env').chmod(0o600)
     records = []
@@ -609,6 +620,7 @@ def backup(svc, root, mounts, old, old_image_id, *, local_image=None, old_image_
         cmd(['docker', 'run', '--rm', '--network', 'none', '--mount', f'type=volume,source={volume},target=/source,readonly',
              '--mount', f'type=bind,source={path},target=/backup', svc.get('archive_image', 'busybox:1.36.1'),
              'sh', '-c', f'cd /source && tar -cpf /backup/{archive} .'], timeout=3600)
+        (path / archive).chmod(0o600)
         with tarfile.open(path / archive) as t:
             if t.getmembers() is None:
                 raise UpdateError('Unreadable archive')
@@ -623,6 +635,7 @@ def backup(svc, root, mounts, old, old_image_id, *, local_image=None, old_image_
             raise UpdateError(f'Bind source type changed: {source}')
         archive = f'bind-{index:02d}.tar'
         archive_bind(source, path / archive)
+        (path / archive).chmod(0o600)
         verify_bind_archive(path / archive)
         bind_records.append({'source': str(source), 'kind': kind,
                              'archive': archive, 'sha256': sha256(path / archive)})

@@ -24,14 +24,14 @@ class Retention(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.parent = self.root / 'app'
-        self.parent.mkdir()
+        self.parent.mkdir(mode=0o700)
         self.svc = {'_name': 'app', 'compose_service': 'app', 'image': 'busybox',
                     'version_variable': 'BASE_VERSION', 'keep_backups': 2, 'backup_retention_days': 30}
 
     def generation(self, age, *, image=IDENT, parent=None):
         name = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=age)).strftime('%Y%m%dT%H%M%SZ')
         path = (parent or self.parent) / name
-        path.mkdir()
+        path.mkdir(mode=0o700)
         env = path / 'versions.env'
         env.write_text('BASE_VERSION=1.2.3\n')
         archive = path / 'volume-00.tar'
@@ -44,7 +44,9 @@ class Retention(unittest.TestCase):
                     'created_at': name, 'versions_sha256': mod.sha256(env), 'binds': [],
                     'volumes': [{'volume': 'app_data', 'archive': archive.name,
                                  'sha256': mod.sha256(archive)}]}
-        (path / 'manifest.json').write_text(json.dumps(manifest))
+        mod.atom_write(path / 'manifest.json', json.dumps(manifest))
+        env.chmod(0o600)
+        archive.chmod(0o600)
         return path
 
     def run_prune(self, apply=False, image=IDENT):
