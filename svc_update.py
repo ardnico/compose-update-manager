@@ -132,11 +132,9 @@ def load_config(path):
     root.mkdir(parents=True, exist_ok=True)
     conf['_backup_root'] = root
     allowlist = conf['global'].get('allowed_bind_roots', [])
-    if not isinstance(allowlist, list) or any(not isinstance(v, str) or not Path(v).is_absolute() or not Path(v).is_dir() for v in allowlist):
+    if not isinstance(allowlist, list) or any(not isinstance(v, str) for v in allowlist):
         raise UpdateError('global.allowed_bind_roots must list existing absolute directories')
-    for v in allowlist:
-        if Path(v).resolve() == Path('/') or any(p.is_symlink() for p in (Path(v), *Path(v).parents)):
-            raise UpdateError(f'Unsafe allowed_bind_roots entry: {v}')
+    conf['global']['allowed_bind_roots'] = normalize_bind_roots(allowlist)
     services = conf.get('services', {})
     if not services:
         raise UpdateError('No [services.*] configured')
@@ -325,6 +323,24 @@ def ensure_plain_tree(source):
     return 'directory'
 
 
+def normalize_bind_roots(roots):
+    """Validate and normalize both TOML strings and internal Path objects."""
+    normalized = []
+    for value in roots:
+        if not isinstance(value, (str, Path)):
+            raise UpdateError('Invalid allowed_bind_roots entry')
+        path = Path(value)
+        if not path.is_absolute() or not path.is_dir():
+            raise UpdateError(f'allowed_bind_roots must contain existing absolute directories: {path}')
+        if any(p.is_symlink() for p in (path, *path.parents)):
+            raise UpdateError(f'Unsafe allowed_bind_roots entry: {path}')
+        resolved = path.resolve(strict=True)
+        if resolved == Path('/'):
+            raise UpdateError(f'Unsafe allowed_bind_roots entry: {path}')
+        normalized.append(resolved)
+    return normalized
+
+
 def check_bind_source(source, backup_root, allowed_roots, writable):
     """Validated canonical host path, guarded against destructive restore."""
     if not source or not Path(source).is_absolute():
@@ -338,6 +354,7 @@ def check_bind_source(source, backup_root, allowed_roots, writable):
     if resolved == Path('/') or under(backup_root, resolved) or under(resolved, backup_root):
         raise UpdateError(f'Unsafe bind/backup overlap: {resolved}')
     if writable:
+        allowed_roots = normalize_bind_roots(allowed_roots)
         if not allowed_roots:
             raise UpdateError('RW bind mount requires global.allowed_bind_roots allowlist')
         if not any(under(resolved, root) and resolved != root for root in allowed_roots):
@@ -403,7 +420,7 @@ def inspect_stack(svc, config, backup_root=None, allowed_roots=()):
     named = set()
     binds = {}
     backup_root = backup_root or Path('/var/backups/svc-update').resolve()
-    allowed_roots = [Path(root).resolve(strict=True) for root in allowed_roots]
+    allowed_roots = normalize_bind_roots(allowed_roots)
     target_mounts = services[target].get('volumes', [])
     for mount in target_mounts:
         if not isinstance(mount, dict):
@@ -530,12 +547,31 @@ def verify_candidate(svc, candidate, config, file):
     return ref
 
 
+def build_source_revision(svc, version_file):
+    """Optional guard against dirty Git working trees; not an immutable snapshot."""
+    if not svc['local_build'].get('require_clean_git', False):
+        return None
+    build = compose_config(svc, version_file)['services'][svc['compose_service']]['build']
+    context = Path(build['context'])
+    if not context.is_absolute():
+        context = svc['_dir'] / context
+    if not context.is_dir():
+        raise UpdateError('require_clean_git requires a local Git build context')
+    git = ['git', '-C', str(context)]
+    if cmd(git + ['status', '--porcelain=v1', '--untracked-files=all']):
+        raise UpdateError('Local build Git working tree is dirty')
+    return cmd(git + ['rev-parse', 'HEAD'])
+
+
 def build_candidate(svc, version_file, staged_ref):
     # A separate output tag keeps the currently deployed tag available until backup completes.
+    revision = build_source_revision(svc, version_file)
     overlay = version_file.with_name('build.json')
     overlay.write_text(json.dumps({'services': {svc['compose_service']: {'image': staged_ref}}}), encoding='utf-8')
     compose(svc, 'build', '--pull', svc['compose_service'], version_file=version_file,
             extra_files=(overlay,), timeout=3600)
+    if revision is not None and build_source_revision(svc, version_file) != revision:
+        raise UpdateError('Local build Git revision changed during build')
     return image_id(staged_ref)
 
 def archive_bind(source, destination):
@@ -638,12 +674,21 @@ def restore(svc, path, with_versions=True, allowed_roots=(), backup_root=None):
         raise UpdateError('Incompatible backup scope; v0.2 full-stack archives require old recovery procedure')
     if sha256(path / 'versions.env') != manifest['versions_sha256']:
         raise UpdateError('Backup versions checksum mismatch')
+    if with_versions:
+        key = svc['version_variable']
+        if parse_env(path / 'versions.env').get(key) != manifest['old_version']:
+            raise UpdateError('Backup version does not match manifest')
+        if key not in parse_env(svc['_dir'] / 'versions.env'):
+            raise UpdateError('Managed version variable missing from current configuration')
     expected_id = manifest['old_image_id']
     old_ref = manifest.get('old_image_ref', f'{svc["image"]}:{manifest["old_version"]}')
     local_image = manifest.get('local_image')
     if local_image is not None:
-        versions = path / 'versions.env' if with_versions else None
-        restore_ref = target_image(svc, compose_config(svc, versions), manifest['old_version'])
+        if with_versions:
+            with candidate_env(svc, manifest['old_version']) as versions:
+                restore_ref = target_image(svc, compose_config(svc, versions), manifest['old_version'])
+        else:
+            restore_ref = target_image(svc, compose_config(svc), manifest['old_version'])
         if image_key(restore_ref) != image_key(local_image):
             raise UpdateError('Backup local image does not match the current Compose definition')
         if tagged_image_id(local_image) == expected_id:
@@ -670,7 +715,7 @@ def restore(svc, path, with_versions=True, allowed_roots=(), backup_root=None):
     target = svc['compose_service']
     compose(svc, 'stop', target, timeout=300)
     if with_versions:
-        atom_write(svc['_dir'] / 'versions.env', (path / 'versions.env').read_text(encoding='utf-8'))
+        replace_env(svc['_dir'] / 'versions.env', svc['version_variable'], manifest['old_version'])
     for row in manifest['volumes']:
         cmd(['docker', 'run', '--rm', '--network', 'none', '--mount', f'type=volume,source={row["volume"]},target=/target',
              '--mount', f'type=bind,source={path},target=/backup,readonly', svc.get('archive_image', 'busybox:1.36.1'),
@@ -826,17 +871,19 @@ def do_upgrade(conf, svc, candidate, apply=False):
     journal = root / svc['_name'] / 'inflight.json'
     if journal.exists():
         raise UpdateError(f'Existing interrupted transaction: {journal}. Manual review required')
-    config = compose_config(svc)
-    mounts = inspect_stack(svc, config, root, conf['global'].get('allowed_bind_roots', []))
-    old_ref = target_image(svc, config, old)
-    previous_id = image_id(old_ref)
-    if mounts.get('running_image_id') not in (None, previous_id):
-        raise UpdateError(f'Running container does not match the configured image {old_ref}')
     local = 'local_build' in svc
     staged_ref = archive_ref = new_ref = new_id = None
     existing_new_id = None
     committed = False
+    deployment_started = False
+    previous_id = None
     try:
+        config = compose_config(svc)
+        mounts = inspect_stack(svc, config, root, conf['global'].get('allowed_bind_roots', []))
+        old_ref = target_image(svc, config, old)
+        previous_id = image_id(old_ref)
+        if mounts.get('running_image_id') not in (None, previous_id):
+            raise UpdateError(f'Running container does not match the configured image {old_ref}')
         # Resolve and build/pull the candidate while the old container is running.
         with candidate_env(svc, candidate) as version_file:
             new_ref = verify_candidate(svc, candidate, config, version_file)
@@ -862,8 +909,14 @@ def do_upgrade(conf, svc, candidate, apply=False):
             raise UpdateError(f'Configured image tag changed during preparation: {old_ref}')
         previous = ImageVersion(old, archive_ref or old_ref, previous_id)
         upcoming = ImageVersion(candidate, new_ref, new_id)
+        deployment_started = True
         backup_dir = deploy_update(conf, svc, mounts, previous, upcoming, old_ref, existing_new_id)
         committed = True
+    except Exception as exc:
+        if not deployment_started:
+            emit(conf, f'ABORTED {svc["_name"]} {old} -> {candidate}',
+                 f'Preparation failed: {exc}\nNo new version deployed; target was not stopped.')
+        raise
     finally:
         if staged_ref:
             remove_temporary_image(staged_ref, new_id)

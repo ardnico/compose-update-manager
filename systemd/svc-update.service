@@ -14,4 +14,8 @@ UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
+# Docker CLI/Buildx need writable configuration even when /root is hidden.
+StateDirectory=svc-update-docker
+StateDirectoryMode=0700
+Environment=DOCKER_CONFIG=/var/lib/svc-update-docker
 # Requires access to Docker socket and managed services, so this is root-equivalent.
