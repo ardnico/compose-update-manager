@@ -138,6 +138,8 @@ health_url = "http://127.0.0.1:18081/"
 
 [services.local-demo.local_build]
 base_argument = "BASE_IMAGE"
+# svc-update-build:* を本ツール専用にできる場合のみ有効にする
+exclusive_staging_namespace = true
 ```
 
 ```bash
@@ -187,9 +189,54 @@ sudo svc-update --config /path/to/config.toml status
 | `archive_image` | 名前付きボリュームのアーカイブ・復元に使うイメージ。既定は `busybox:1.36.1`。 |
 | `health_url` | 実更新・復元の確認に使うHTTP URL。ホスト側から `127.0.0.1` または `localhost` でアクセスでき、HTTP 200を返すURLを指定します。Docker側にヘルスチェックがある場合は、その結果も `healthy` になる必要があります。 |
 | `health_timeout_seconds` | ヘルスチェックの待機時間。既定は `150` 秒。 |
+| `local_build.exclusive_staging_namespace` | 実更新に必須。svc-update-build:* を他の Docker 操作から排他できる場合のみ true。Docker 自体をロックする機能ではありません。 |
 | `local_build.base_argument` | Dockerfileへベースイメージの参照を渡すComposeのビルド引数名。この設定を追加するとローカルビルドモードで動作します。 |
 
 Composeファイルを明示しない場合は、`compose.yaml`、`compose.yml`、`docker-compose.yaml`、`docker-compose.yml` の順で最初に見つかった1つを選びます。オーバーライドファイルも使う運用なら `compose_files = ["compose.yaml", "compose.override.yaml"]` のように順番を指定します。
+
+### 中断時の復旧
+
+```bash
+sudo svc-update recover app
+sudo svc-update recover app --apply
+```
+
+対象サービス設定で `auto_update = true` と `auto_recover = true` を指定すると、
+次回の `run --apply` が安全に識別できる停止段階・確定済み段階を復旧します。
+既定では自動復旧しません。停止した旧コンテナは同一IDを確認して再開し、
+確定済みの更新は正常性を確認して履歴を確定します。同じ実行で再更新しません。
+
+バックアップ中の中断は孤立したアーカイブ処理が終了していることを確認してから
+手動 `recover --apply` を実行します。配備中・ロールバック中・旧形式の
+ジャーナルは自動処理の対象外です。データ復元の要否を判断して既存の
+`restore` を利用します。復旧は一時タグやバックアップを削除しません。
+外部Docker操作やファイル変更、過去の残存プロセスを排除できる場合だけ利用してください。
+
+### バックアップの世代管理
+
+必要な場合のみ、サービス設定に以下の2項目を追加します。
+
+```toml
+keep_backups = 3
+backup_retention_days = 30
+```
+
+最新3世代の検証済みバックアップは日数にかかわらず保持し、それより古く、
+完了日時から30日を超えた世代だけを削除候補とします。
+不正・不完全・リンク・マウント・未知ファイルを含む世代は削除しません。
+保持側にチェックサム検証済みかつ旧イメージIDが一致する世代が最低1つ必要です。
+完全な復元成功を保証するものではありません。
+
+```bash
+sudo svc-update prune-backups app
+sudo svc-update prune-backups app --apply
+```
+
+既定では無効であり、夜間更新からは自動実行しません。
+削除時は他のバックアップ操作やDockerタグ更新を排除してください。
+バックアップ先は実行ユーザー所有かつ他ユーザー書き込み禁止にします。
+中断された削除の `.prune-*` ディレクトリは手動確認が必要です。
+別媒体へのバックアップと復元試験を先に実施してください。
 
 ### 更新ポリシー
 

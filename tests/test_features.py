@@ -110,23 +110,23 @@ class TargetOnly(unittest.TestCase):
     def test_format3_restore_touches_target_only(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            old_versions = 'NGINX_VERSION=1.2.3\n'
-            (root / 'versions.env').write_text('NGINX_VERSION=1.2.4\n')
+            old_versions = 'NGINX_VERSION=1.2.3\nAPP_VERSION=2.0.0\n'
+            (root / 'versions.env').write_text('NGINX_VERSION=1.2.4\nAPP_VERSION=2.1.0\n')
             path = root / 'archive'
             path.mkdir()
             (path / 'versions.env').write_text(old_versions)
             manifest = {'format': 3, 'scope': 'target', 'service': 'nginx',
                         'compose_service': 'nginx', 'old_version': '1.2.3',
-                        'old_image_id': 'sha256:old', 'versions_sha256': mod.sha256(path / 'versions.env'),
+                        'old_image_id': 'sha256:' + 'a' * 64, 'versions_sha256': mod.sha256(path / 'versions.env'),
                         'volumes': [], 'binds': []}
             (path / 'manifest.json').write_text(json.dumps(manifest))
-            svc = {'_name': 'nginx', '_dir': root, 'compose_service': 'nginx', 'image': 'nginx'}
+            svc = {'_name': 'nginx', '_dir': root, 'compose_service': 'nginx', 'image': 'nginx', 'version_variable': 'NGINX_VERSION'}
             events = []
             with patch.object(mod, 'compose', side_effect=lambda _svc, *args, **kwargs: events.append(args)), \
-                 patch.object(mod, 'cmd', return_value='sha256:old'), \
+                 patch.object(mod, 'cmd', return_value='sha256:' + 'a' * 64), \
                  patch.object(mod, 'health'):
                 mod.restore(svc, path)
-            self.assertEqual((root / 'versions.env').read_text(), old_versions)
+            self.assertEqual((root / 'versions.env').read_text(), 'NGINX_VERSION=1.2.3\nAPP_VERSION=2.1.0\n')
             self.assertEqual(events, [('stop', 'nginx'),
                 ('up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'nginx')])
             with patch.object(mod, 'compose') as run, patch.object(mod, 'tagged_image_id', return_value=None):
@@ -146,6 +146,20 @@ class TargetOnly(unittest.TestCase):
 
 
 class LocalBuild(unittest.TestCase):
+    def test_optional_git_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            svc = {'_dir': root, 'compose_service': 'app', 'local_build': {'require_clean_git': True}}
+            config = {'services': {'app': {'build': {'context': str(root)}}}}
+            with patch.object(mod, 'compose_config', return_value=config), \
+                 patch.object(mod, 'cmd', side_effect=['', 'abc123']):
+                self.assertEqual(mod.build_source_revision(svc, root / 'versions.env'), 'abc123')
+            with patch.object(mod, 'compose_config', return_value=config), \
+                 patch.object(mod, 'cmd', return_value=' M Dockerfile'):
+                with self.assertRaisesRegex(mod.UpdateError, 'dirty'):
+                    mod.build_source_revision(svc, root / 'versions.env')
+
+
     def test_candidate_may_only_change_output_tag_and_base_argument(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

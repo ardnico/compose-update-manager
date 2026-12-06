@@ -14,6 +14,8 @@ to = ["ops@example.invalid"]
 [services.nginx]
 enabled = false
 auto_update = false
+# Optional safe-stage recovery on run --apply; requires exclusive service ownership.
+# auto_recover = true
 policy = "patch"  # patch, minor, major, any, latest
 image = "nginx"   # Public Docker Hub images only
 compose_service = "web" # The services: KEY, not container_name
@@ -25,6 +27,9 @@ version_variable = "NGINX_VERSION"
 # Keep the immediately previous image as well as the running image.
 # Omit this setting to keep all previous images.
 keep_previous_images = 1
+# Optional manual backup pruning; set both or neither.
+# keep_backups = 3
+# backup_retention_days = 30
 archive_image = "busybox:1.36.1"
 health_url = "http://127.0.0.1:18080/"
 health_timeout_seconds = 90
@@ -34,6 +39,8 @@ health_timeout_seconds = 90
 [services.app]
 enabled = false
 auto_update = false
+# Optional safe-stage recovery on run --apply; requires exclusive service ownership.
+# auto_recover = true
 policy = "patch"
 image = "busybox" # Docker Hub base repository used in the Dockerfile
 compose_service = "app"
@@ -41,8 +48,16 @@ directory = "/srv/containers/app"
 compose_file = "docker-compose.yml"
 version_variable = "APP_BASE_VERSION"
 keep_previous_images = 2
+# keep_backups = 3
+# backup_retention_days = 30
 health_url = "http://127.0.0.1:18081/"
 
 [services.app.local_build]
 # Set build.args.BASE_IMAGE to busybox:${APP_BASE_VERSION} in Compose.
 base_argument = "BASE_IMAGE"
+# Required for applied local builds. Set true ONLY if this updater owns
+# svc-update-build:* exclusively (no other Docker client may mutate/use those tags).
+# exclusive_staging_namespace = true
+
+# Optional: refuse dirty Git trees and detect HEAD changes during build.
+# require_clean_git = true
