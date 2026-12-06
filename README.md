@@ -1,4 +1,4 @@
-# Compose Update Manager — v0.3 preview
+# Compose Update Manager — v0.5
 
 A conservative updater for Docker Compose services that use **public Docker Hub** images directly or build their own images from a public Docker Hub base. Requires Python 3.11+, Docker Engine, the Docker Compose plugin and systemd on Linux. Python standard library only.
 
@@ -6,7 +6,17 @@ For installation, configuration, log queries, and recovery procedures in Japanes
 
 Validate each target's update and recovery on a disposable Compose stack before enabling unattended updates. See [Server validation](#server-validation) for the BusyBox test results.
 
-## New in v0.3
+## New in v0.5
+
+- Persistent staging ledger and guarded cleanup of verified temporary build tags.
+- Backup inventory with image identity checks and opt-in manual backup retention.
+- Opt-in interrupted-update recovery for verified safe stages only. Ambiguous stages require manual recovery.
+- Consistent writable bind validation, preserved sibling versions and project env POSIX metadata, private backup artifacts.
+- Real SMTP and systemd timer regression coverage.
+
+See [v0.5 release notes](doc/release-v0.5.md) for acceptance results, migration requirements and limitations.
+
+## Introduced in v0.3
 
 - Recognizes `compose.yaml`, `compose.yml`, `docker-compose.yaml` and `docker-compose.yml`; one file is auto-selected in that priority order. `compose_file` or ordered `compose_files` in the TOML configuration can select custom filenames and additional overlays.
 - Only the **target service** is stopped and restarted. It uses `docker compose stop SERVICE` and `docker compose up -d --no-deps --no-build --pull never SERVICE`.
